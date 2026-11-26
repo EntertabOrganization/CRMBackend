@@ -1492,6 +1492,8 @@ export class CommerceService {
         throw conflict("REFUND_APPROVAL_REQUIRED", "Use the Commerce approval and provider refund lifecycle.");
       if (p.settlementStatus !== "SUCCEEDED")
         throw conflict("REFUND_PAYMENT_NOT_SETTLED", "Payment is not settled.");
+      if (typeof input.currencyCode !== "string" || !input.currencyCode.trim())
+        throw badRequest("VALIDATION_ERROR", "currencyCode is required.");
       if (input.currencyCode.toUpperCase() !== p.currencyCode)
         throw conflict("REFUND_CURRENCY_MISMATCH", "Refund currency differs.");
       const old = this.idempotent(
@@ -1878,7 +1880,7 @@ export class CommerceService {
     currencyRaw: string,
     inputs: LineInput[],
   ): MoneyLine[] {
-    const currency = currencyRaw.toUpperCase();
+    const currency = typeof currencyRaw === "string" ? currencyRaw.toUpperCase() : "";
     if (
       !isValidCurrency(currency) ||
       !Array.isArray(inputs) ||

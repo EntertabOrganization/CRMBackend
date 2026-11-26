@@ -1,6 +1,6 @@
 import type { SessionContext, User } from './domain';
 import { AuditService } from './audit-service';
-import { badRequest, conflict, forbidden, notFound, unauthorized } from './errors';
+import { badRequest, conflict, forbidden, notFound, unauthorized, type AppError } from './errors';
 import type { GoogleAuthProvider, MailService } from './providers';
 import { safeUser } from './sanitize';
 import {
@@ -8,13 +8,14 @@ import {
   addHours,
   assertPasswordPolicy,
   hashSecret,
+  newNumericCode,
   newSecretToken,
   normalizeEmail,
   signAccessToken,
   verifyHash,
 } from './security';
 import type { InMemoryStore } from './store';
-import { requireEmail, requireText } from './validation';
+import { optionalBirthDate, optionalPhone, requireEmail, requireText } from './validation';
 import { WorkspaceService } from './workspace-service';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
@@ -24,6 +25,9 @@ type AuthResult = SessionContext & {
   refreshToken: string;
 };
 
+const CODE_TTL_MS = 15 * 60 * 1000;
+const MAX_CODE_ATTEMPTS = 5;
+
 export class AuthService {
   constructor(
     private readonly store: InMemoryStore,
@@ -31,25 +35,30 @@ export class AuthService {
     private readonly google: GoogleAuthProvider,
   ) {}
 
-  async signup(input: { firstName: string; lastName: string; email: string; password: string; referral?: unknown }) {
+  async signup(input: { firstName: string; lastName: string; email: string; password: string; phone?: unknown; dateOfBirth?: unknown; referral?: unknown }) {
     const referral = z.strictObject({ visitorToken: z.string().regex(/^[A-Za-z0-9_-]{16,200}$/), consent: z.literal('ATTRIBUTION') }).optional().parse(input.referral);
     requireText(input.firstName, 'firstName');
     requireText(input.lastName, 'lastName');
     requireEmail(input.email);
     assertPasswordPolicy(input.password);
+    const phone = optionalPhone(input.phone);
+    const dateOfBirth = optionalBirthDate(input.dateOfBirth);
     const email = normalizeEmail(input.email);
     if (this.store.state.users.some((user) => user.email === email)) {
       throw conflict('EMAIL_ALREADY_EXISTS', 'A user with this email already exists.');
     }
 
-    const token = newSecretToken();
+    const meta = {
+      ...(referral ? { partnerReferralVisitorRef: createHash('sha256').update('visitor:' + referral.visitorToken).digest('hex') } : {}),
+      ...(phone || dateOfBirth ? { profile: { phone, dateOfBirth } } : {}),
+    };
     const user: User = {
       id: this.store.id(),
       firstName: input.firstName.trim(),
       lastName: input.lastName.trim(),
       email,
       settings: {},
-      meta: referral ? { partnerReferralVisitorRef: createHash('sha256').update('visitor:' + referral.visitorToken).digest('hex') } : null,
+      meta: Object.keys(meta).length ? meta : null,
       status: 'PENDING_VERIFICATION',
       emailVerifiedAt: null,
       isDeleted: false,
@@ -63,14 +72,7 @@ export class AuthService {
       passwordHash: await hashSecret(input.password),
       isDeleted: false,
     });
-    this.store.state.emailVerificationTokens.push({
-      id: this.store.id(),
-      userId: user.id,
-      tokenHash: await hashSecret(token),
-      expiresAt: addHours(new Date(), 24),
-      consumedAt: null,
-      isDeleted: false,
-    });
+    const { token, code } = await this.issueVerification(user.id);
     new AuditService(this.store).write({
       actorUserId: user.id,
       action: 'AUTH.USER_SIGNED_UP',
@@ -78,8 +80,8 @@ export class AuthService {
       entityId: user.id,
       afterData: safeUser(user),
     });
-    await this.mailer.sendVerificationEmail(email, token);
-    return { user: safeUser(user), verificationToken: token };
+    await this.mailer.sendVerificationEmail(email, token, code);
+    return { user: safeUser(user), verificationToken: token, verificationCode: code };
   }
 
   async verifyEmail(token: string): Promise<AuthResult> {
@@ -90,6 +92,28 @@ export class AuthService {
       throw badRequest('TOKEN_INVALID', 'Email verification token is invalid.');
     }
 
+    return this.activate(user, record, now);
+  }
+
+  /**
+   * Verifies the five-digit code for one pending account. A failure is returned instead of thrown so the caller can
+   * commit the attempt counter before rejecting the request. Unknown emails look exactly like wrong codes.
+   */
+  async verifyEmailCode(emailInput: string, code: string): Promise<{ session: AuthResult } | { failure: AppError }> {
+    const failure = badRequest('CODE_INVALID', 'The code is wrong or has expired. Request a new code.');
+    const email = normalizeEmail(requireEmail(emailInput));
+    if (!/^\d{5}$/.test(requireText(code, 'code'))) return { failure };
+    const now = new Date();
+    const user = this.store.state.users.find((item) => item.email === email && item.status === 'PENDING_VERIFICATION' && !item.isDeleted);
+    const record = user && this.store.state.emailVerificationTokens.find((item) =>
+      item.userId === user.id && !item.isDeleted && !item.consumedAt && item.codeHash && item.codeExpiresAt && item.codeExpiresAt > now && (item.codeAttempts ?? 0) < MAX_CODE_ATTEMPTS);
+    if (!user || !record) return { failure };
+    record.codeAttempts = (record.codeAttempts ?? 0) + 1;
+    if (!(await verifyHash(record.codeHash!, code))) return { failure };
+    return { session: await this.activate(user, record, now) };
+  }
+
+  private async activate(user: User, record: { consumedAt?: Date | null }, now: Date) {
     user.status = 'ACTIVE';
     user.emailVerifiedAt = now;
     record.consumedAt = now;
@@ -97,25 +121,34 @@ export class AuthService {
     return this.issueSession(user, workspace.id, 'AUTH.EMAIL_VERIFIED');
   }
 
+  private async issueVerification(userId: string) {
+    const token = newSecretToken();
+    const code = newNumericCode();
+    this.store.state.emailVerificationTokens.push({
+      id: this.store.id(),
+      userId,
+      tokenHash: await hashSecret(token),
+      codeHash: await hashSecret(code),
+      codeExpiresAt: new Date(Date.now() + CODE_TTL_MS),
+      codeAttempts: 0,
+      expiresAt: addHours(new Date(), 24),
+      consumedAt: null,
+      isDeleted: false,
+    });
+    return { token, code };
+  }
+
   async resendVerification(emailInput: string) {
-    const email = normalizeEmail(emailInput);
+    const email = normalizeEmail(requireEmail(emailInput));
     const user = this.store.state.users.find((item) => item.email === email && item.status === 'PENDING_VERIFICATION' && !item.isDeleted);
     if (!user) return { sent: true };
 
     for (const existing of this.store.state.emailVerificationTokens.filter((item) => item.userId === user.id && !item.consumedAt)) {
       existing.consumedAt = new Date();
     }
-    const token = newSecretToken();
-    this.store.state.emailVerificationTokens.push({
-      id: this.store.id(),
-      userId: user.id,
-      tokenHash: await hashSecret(token),
-      expiresAt: addHours(new Date(), 24),
-      consumedAt: null,
-      isDeleted: false,
-    });
-    await this.mailer.sendVerificationEmail(email, token);
-    return { sent: true, verificationToken: token };
+    const { token, code } = await this.issueVerification(user.id);
+    await this.mailer.sendVerificationEmail(email, token, code);
+    return { sent: true, verificationToken: token, verificationCode: code };
   }
 
   async signin(emailInput: string, password: string): Promise<AuthResult> {
@@ -169,7 +202,7 @@ export class AuthService {
   }
 
   async forgotPassword(emailInput: string) {
-    const email = normalizeEmail(emailInput);
+    const email = normalizeEmail(requireEmail(emailInput));
     const user = this.store.state.users.find((item) => item.email === email && !item.isDeleted);
     if (!user) return { sent: true };
     const token = newSecretToken();
@@ -263,7 +296,8 @@ export class AuthService {
   me(userId: string) {
     const user = this.store.state.users.find((item) => item.id === userId && !item.isDeleted);
     if (!user) throw unauthorized();
-    return new WorkspaceService(this.store).resolveSession(user);
+    const profile = (user.meta as { profile?: { phone: string | null; dateOfBirth: string | null } } | null)?.profile ?? null;
+    return { ...new WorkspaceService(this.store).resolveSession(user), profile };
   }
 
   private assertCanAuthenticate(user: User) {

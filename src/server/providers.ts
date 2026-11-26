@@ -5,10 +5,11 @@ export type SentMail = {
   to: string;
   subject: string;
   token?: string;
+  code?: string;
 };
 
 export interface MailService {
-  sendVerificationEmail(to: string, token: string): Promise<void>;
+  sendVerificationEmail(to: string, token: string, code?: string): Promise<void>;
   sendPasswordResetEmail(to: string, token: string): Promise<void>;
   sendInvitationEmail(to: string, token: string): Promise<void>;
 }
@@ -16,14 +17,14 @@ export interface MailService {
 export class MemoryMailService implements MailService {
   sent: SentMail[] = [];
 
-  private record(mail: SentMail) {
+  protected record(mail: SentMail) {
     this.sent.push(mail);
     const mailbox = process.env.TEST_MAILBOX_FILE;
     if (mailbox) appendFileSync(mailbox, `${JSON.stringify(mail)}\n`, { encoding: 'utf8' });
   }
 
-  async sendVerificationEmail(to: string, token: string) {
-    this.record({ to, subject: 'Verify your EntertabCRM email', token });
+  async sendVerificationEmail(to: string, token: string, code?: string) {
+    this.record({ to, subject: 'Verify your EntertabCRM email', token, code });
   }
 
   async sendPasswordResetEmail(to: string, token: string) {

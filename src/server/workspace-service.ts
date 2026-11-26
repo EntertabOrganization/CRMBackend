@@ -71,6 +71,11 @@ export class WorkspaceService {
     this.store.state.workspaces.push(workspace);
     this.store.state.roles.push(role);
     this.store.state.workspaceMemberships.push(membership);
+    // Dedicated-privilege modules have no owner bypass and also check shared keys, so defaults are explicit grants (same as the seeded admin).
+    for (const permission of this.store.state.permissions) {
+      if (permission.isDeleted || !(PERMISSION_CATALOG as readonly string[]).includes(permission.key)) continue;
+      this.store.state.rolePermissions.push({ id: this.store.id(), roleId: role.id, permissionId: permission.id, scope: 'WORKSPACE', isDeleted: false });
+    }
     new CrmPipelineService(this.store).bootstrapDefaults(workspace.id);
     new AuditService(this.store).write({
       workspaceId: workspace.id,

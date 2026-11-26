@@ -4,8 +4,12 @@ import { badRequest, conflict, forbidden, notFound } from './errors';
 import type { MailService } from './providers';
 import { addDays, hashSecret, newSecretToken, normalizeEmail, verifyHash } from './security';
 import { safeUser } from './sanitize';
+import { requireEmail, requireObject, requireText } from './validation';
 import type { InMemoryStore } from './store';
 import { WorkspaceService } from './workspace-service';
+
+/** Written by the server only. */
+const PROTECTED_META = ['service', 'profile', 'partnerReferralVisitorRef'];
 
 export class UserService {
   constructor(private readonly store: InMemoryStore, private readonly mailer: MailService) {}
@@ -31,6 +35,8 @@ export class UserService {
     if (requester.id !== id) {
       if (!workspaceId) throw forbidden();
       new WorkspaceService(this.store).assertMembership(requester.id, workspaceId);
+      // Membership of the caller alone would expose every account in the system.
+      if (!this.store.state.workspaceMemberships.some((item) => item.workspaceId === workspaceId && item.userId === id && !item.isDeleted)) throw notFound('User');
     }
     const user = this.store.state.users.find((item) => item.id === id && !item.isDeleted);
     if (!user) throw notFound('User');
@@ -44,7 +50,7 @@ export class UserService {
     if (!targetRole) throw badRequest('ROLE_REQUIRED', 'A valid role is required before inviting a user.');
     if (targetRole.isOwnerRole) throw forbidden('Owner/Admin role cannot be manually assigned.');
 
-    const email = normalizeEmail(input.email);
+    const email = normalizeEmail(requireEmail(input.email));
     const token = newSecretToken();
     const invitation = {
       id: this.store.id(),
@@ -111,7 +117,19 @@ export class UserService {
     const user = this.store.state.users.find((item) => item.id === id && !item.isDeleted);
     if (!user) throw notFound('User');
     const before = { ...user };
-    Object.assign(user, input);
+    // Only profile fields are writable: identity, status and verification never come from the request body.
+    if (input.firstName !== undefined) user.firstName = requireText(input.firstName, 'firstName');
+    if (input.lastName !== undefined) user.lastName = requireText(input.lastName, 'lastName');
+    if (input.settings !== undefined) user.settings = requireObject(input.settings, 'settings');
+    if (input.meta !== undefined) {
+      const current = (user.meta ?? {}) as Record<string, unknown>;
+      const next = input.meta === null ? {} : { ...requireObject(input.meta, 'meta') };
+      for (const key of PROTECTED_META) {
+        delete next[key];
+        if (key in current) next[key] = current[key];
+      }
+      user.meta = (Object.keys(next).length ? next : null) as User['meta'];
+    }
     new AuditService(this.store).write({
       actorUserId: requester.id,
       action: 'USER.PROFILE_UPDATED',

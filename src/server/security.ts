@@ -1,5 +1,5 @@
 import argon2 from 'argon2';
-import { createHmac, timingSafeEqual } from 'crypto';
+import { createHmac, randomInt, timingSafeEqual } from 'crypto';
 import { badRequest, unauthorized } from './errors';
 
 export function normalizeEmail(email: string) {
@@ -13,6 +13,11 @@ export function assertPasswordPolicy(password: string) {
   if (!/[a-z]/.test(password) || !/[A-Z]/.test(password) || !/[0-9]/.test(password)) {
     throw badRequest('WEAK_PASSWORD', 'Password must include uppercase, lowercase and number characters.');
   }
+}
+
+/** Five-digit one-time code. Only safe together with a short expiry and an attempt limit. */
+export function newNumericCode(): string {
+  return String(randomInt(0, 100000)).padStart(5, '0');
 }
 
 export function newSecretToken() {

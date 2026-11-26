@@ -10,7 +10,8 @@ export async function GET(request: NextRequest, { params }: Params) {
   return route(async () => {
     const { user, workspaceId, actor } = await requireWorkspaceContext(request);
     const { id } = await params;
-    return appContext.fields.decorate(actor, 'COMPANY', [appContext.crmCore.getRecord(user, workspaceId, 'COMPANY', id)])[0];
+    const records = appContext.fields.decorate(actor, 'COMPANY', [appContext.crmCore.getRecord(user, workspaceId, 'COMPANY', id)]);
+    return appContext.crmCore.withCompanyDetails(workspaceId, records)[0];
   });
 }
 

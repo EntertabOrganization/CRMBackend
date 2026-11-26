@@ -16,7 +16,8 @@ import { FieldEngine } from './fields/field-engine';
 import { PartnerService } from './partner-service';
 import { UnconfiguredFilePort } from './ports';
 import type { FilePort, NotificationPort } from './ports';
-import { FakeGoogleAuthProvider, MemoryMailService } from './providers';
+import { AccountMailService } from './mail-delivery';
+import { FakeGoogleAuthProvider } from './providers';
 import { RealtimeHub } from './realtime';
 import { RoleService } from './role-service';
 import { InMemoryStore } from './store';
@@ -34,7 +35,7 @@ import { SpaSharedRegistry } from './spa/shared-registry';
 
 function createAppContext(contentAuthority?: FileContentAuthority) {
   const store = new InMemoryStore();
-  const mailer = new MemoryMailService();
+  const mailer = new AccountMailService();
   const google = new FakeGoogleAuthProvider();
   const realtime = new RealtimeHub();
   const access = new AccessService(store);

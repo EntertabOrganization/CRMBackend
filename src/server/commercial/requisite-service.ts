@@ -683,6 +683,21 @@ export class RequisiteService {
     return this.bank(actor.workspaceId, requisiteId, bankId);
   }
 
+  listSellers(actor: ActorContext) {
+    this.support.require(actor, "requisite.read");
+    return this.store.state.sellerCompanyBindings
+      .filter((x) => x.workspaceId === actor.workspaceId && x.active)
+      .map((x) => ({
+        ...x,
+        companyName:
+          this.store.state.crmCompanies.find(
+            (company) =>
+              company.id === x.companyId &&
+              company.workspaceId === actor.workspaceId,
+          )?.name ?? null,
+      }));
+  }
+
   configureSeller(
     actor: ActorContext,
     input: {
@@ -712,6 +727,18 @@ export class RequisiteService {
       this.store.state.sellerCompanyBindings
         .filter((x) => x.workspaceId === actor.workspaceId && !x.contextKey)
         .forEach((x) => (x.isWorkspaceDefault = false));
+    // Configuring the same company and context again replaces the earlier binding.
+    this.store.state.sellerCompanyBindings
+      .filter(
+        (x) =>
+          x.workspaceId === actor.workspaceId &&
+          x.companyId === input.companyId &&
+          x.contextKey === (input.contextKey ?? null),
+      )
+      .forEach((x) => {
+        x.active = false;
+        x.isWorkspaceDefault = false;
+      });
     const row: SellerCompanyBinding = {
       id: this.store.id(),
       workspaceId: actor.workspaceId,

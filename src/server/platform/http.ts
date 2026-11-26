@@ -1,7 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
-import { isAppError } from '../errors';
+import { isAppError, isZodError, zodDetails } from '../errors';
 import { prisma } from '../prisma-client';
 import { readJson, readRawBody } from '../request';
 import { checkRateLimit, processRateLimitPolicies } from '../rate-limit';
@@ -64,6 +64,7 @@ export class SuiteRouter {
       let status = 500, code = 'INTERNAL_ERROR', message = 'Request could not be completed.', details: unknown = null;
       const headers: Record<string, string> = { 'x-request-id': requestId };
       if (isAppError(error)) { ({ status, code, message, details } = error); if (code === 'RESOURCE_VERSION_CONFLICT') code = 'VERSION_CONFLICT'; if (status === 429) headers['retry-after'] = '60'; }
+      else if (isZodError(error)) { status = 400; code = 'VALIDATION_FAILED'; message = 'Request validation failed.'; details = zodDetails(error); }
       else if (error instanceof Prisma.PrismaClientKnownRequestError && ['P2002', 'P2034'].includes(error.code)) { status = 409; code = 'VERSION_CONFLICT'; message = 'Concurrent modification; reload and retry.'; }
       else if (error instanceof Prisma.PrismaClientInitializationError) { status = 503; code = 'DEPENDENCY_UNAVAILABLE'; message = 'The database is temporarily unavailable.'; }
       return NextResponse.json({ success: false, error: { code, message, details }, requestId }, { status, headers });

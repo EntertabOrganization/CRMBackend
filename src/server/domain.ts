@@ -48,6 +48,10 @@ export type OneTimeToken = {
   id: string;
   userId: string;
   tokenHash: string;
+  /** Email verification only: short-lived five-digit code. */
+  codeHash?: string | null;
+  codeExpiresAt?: Date | null;
+  codeAttempts?: number;
   expiresAt: Date;
   consumedAt?: Date | null;
   isDeleted: boolean;

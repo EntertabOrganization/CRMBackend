@@ -1,5 +1,6 @@
 import { AuditService } from './audit-service';
 import type {
+  CrmLostReason,
   CrmDeal,
   CrmLead,
   CrmLeadCommunication,
@@ -88,6 +89,8 @@ function now() {
   return new Date();
 }
 
+const DEFAULT_LOST_REASONS = ['Price too high', 'Chose a competitor', 'No budget', 'No response', 'Not a good fit', 'Other'];
+
 export class CrmPipelineService {
   constructor(
     private readonly store: InMemoryStore,
@@ -137,7 +140,66 @@ export class CrmPipelineService {
       { name: 'Won', semanticType: 'SUCCESS', position: 20 },
       { name: 'Lost', semanticType: 'FAILURE', position: 30 },
     ]);
+    this.bootstrapLostReasons(workspaceId);
     return { lead, deal };
+  }
+
+  private bootstrapLostReasons(workspaceId: string) {
+    if (this.store.state.crmLostReasons.some((item) => item.workspaceId === workspaceId)) return;
+    for (const name of DEFAULT_LOST_REASONS) {
+      this.store.state.crmLostReasons.push({ id: this.store.id(), workspaceId, name, isActive: true, isSystem: true });
+    }
+  }
+
+  listLostReasons(actor: User, workspaceId: string, includeInactive = false) {
+    this.assertMembership(actor.id, workspaceId);
+    return this.store.state.crmLostReasons
+      .filter((item) => item.workspaceId === workspaceId && (includeInactive || item.isActive))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  createLostReason(actor: User, workspaceId: string, input: { name?: unknown }) {
+    this.assertPipelineManager(actor.id, workspaceId);
+    const name = this.lostReasonName(input.name);
+    const existing = this.lostReasonByName(workspaceId, name);
+    if (existing?.isActive) throw conflict('CRM_LOST_REASON_EXISTS', 'A lost reason with this name already exists.');
+    const reason = existing ?? { id: this.store.id(), workspaceId, name, isActive: true, isSystem: false };
+    reason.isActive = true;
+    if (!existing) this.store.state.crmLostReasons.push(reason);
+    this.auditLostReason(actor, workspaceId, existing ? 'CRM.LOST_REASON.REACTIVATED' : 'CRM.LOST_REASON.CREATED', reason);
+    return reason;
+  }
+
+  updateLostReason(actor: User, workspaceId: string, id: string, input: { name?: unknown; isActive?: unknown }) {
+    this.assertPipelineManager(actor.id, workspaceId);
+    const reason = this.store.state.crmLostReasons.find((item) => item.id === id && item.workspaceId === workspaceId);
+    if (!reason) throw notFound('CRM_LOST_REASON');
+    if (input.isActive !== undefined && typeof input.isActive !== 'boolean') throw badRequest('VALIDATION_ERROR', 'isActive must be a boolean.');
+    const name = input.name === undefined ? reason.name : this.lostReasonName(input.name);
+    const duplicate = this.lostReasonByName(workspaceId, name);
+    if (duplicate && duplicate.id !== reason.id) throw conflict('CRM_LOST_REASON_EXISTS', 'A lost reason with this name already exists.');
+    if (input.isActive === false && reason.isActive && this.listLostReasons(actor, workspaceId).length === 1) {
+      throw conflict('CRM_LOST_REASON_LAST', 'At least one lost reason must stay active.');
+    }
+    const before = { ...reason };
+    reason.name = name;
+    if (typeof input.isActive === 'boolean') reason.isActive = input.isActive;
+    this.auditLostReason(actor, workspaceId, 'CRM.LOST_REASON.UPDATED', reason, before);
+    return reason;
+  }
+
+  private lostReasonName(value: unknown) {
+    const name = requireText(value, 'name');
+    if (name.length > 120) throw badRequest('VALIDATION_ERROR', 'name must be at most 120 characters.');
+    return name;
+  }
+
+  private lostReasonByName(workspaceId: string, name: string) {
+    return this.store.state.crmLostReasons.find((item) => item.workspaceId === workspaceId && item.name.toLowerCase() === name.toLowerCase());
+  }
+
+  private auditLostReason(actor: User, workspaceId: string, action: string, reason: CrmLostReason, before?: CrmLostReason) {
+    new AuditService(this.store).write({ workspaceId, actorUserId: actor.id, action, entityType: 'CrmLostReason', entityId: reason.id, beforeData: before, afterData: { ...reason } });
   }
 
   backfillLegacyWorkspace(actor: User, workspaceId: string, input: LegacyBackfillInput = {}) {

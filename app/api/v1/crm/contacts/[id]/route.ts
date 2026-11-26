@@ -12,7 +12,8 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   return route(async () => {
     const { user, workspaceId, actor } = await requireWorkspaceContext(request);
     const { id } = await params;
-    return withFields(actor, 'CONTACT', appContext.crmCore.getRecord(user, workspaceId, 'CONTACT', id));
+    const record = withFields(actor, 'CONTACT', appContext.crmCore.getRecord(user, workspaceId, 'CONTACT', id));
+    return appContext.crmCore.withContactDetails(user, workspaceId, [record])[0];
   });
 }
 
@@ -21,5 +22,13 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     const { user, workspaceId, actor } = await requireWorkspaceContext(request);
     const { id } = await params;
     return withFields(actor, 'CONTACT', appContext.crmCore.updateRecord(user, workspaceId, 'CONTACT', id, await readJson<Record<string, unknown>>(request), idempotencyKeyOf(request)));
+  });
+}
+
+export async function DELETE(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+  return route(async () => {
+    const { user, workspaceId } = await requireWorkspaceContext(request);
+    const { id } = await params;
+    return appContext.crmCore.softDeleteContact(user, workspaceId, id);
   });
 }

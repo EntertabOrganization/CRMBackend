@@ -41,3 +41,15 @@ export const tooManyRequests = (message = 'Too many requests. Please try again l
 
 export const fieldValidationFailed = (fields: Record<string, { code: string; message: string; requirementRuleIds?: string[] }[]>) =>
   new AppError('FIELD_VALIDATION_FAILED', 'One or more fields are invalid.', 400, { fields });
+
+type ZodLike = { issues: { path: PropertyKey[]; message: string }[] };
+
+/** Name check for the same reason isAppError avoids instanceof: dev bundles can hold several copies of zod. */
+export function isZodError(error: unknown): error is ZodLike {
+  return error instanceof Error && error.name.endsWith('ZodError') && Array.isArray((error as unknown as ZodLike).issues);
+}
+
+/** Field paths and reasons only; rejected values are never echoed. */
+export function zodDetails(error: ZodLike) {
+  return { fields: error.issues.map((issue) => ({ field: issue.path.map(String).join('.'), reason: issue.message })) };
+}

@@ -35,7 +35,10 @@ export async function register(label: string): Promise<Session> {
   const email = `collab-${label}-${RUN}-${counter}@example.com`;
   const signup = await api('POST', '/api/v1/auth/signup', { body: { firstName: 'Collab', lastName: label, email, password: 'Password1' } });
   if (signup.status !== 200) throw new Error(`signup failed: ${JSON.stringify(signup.body)}`);
-  const verified = await api('POST', '/api/v1/auth/verify-email', { body: { token: signup.data.verificationToken } });
+  // The token is delivered by email only, never in the response.
+  const { appContext } = await import('@/src/server/app-context');
+  const token = [...appContext.mailer.sent].reverse().find((mail) => mail.to === email)?.token;
+  const verified = await api('POST', '/api/v1/auth/verify-email', { body: { token } });
   if (verified.status !== 200) throw new Error(`verify failed: ${JSON.stringify(verified.body)}`);
   return { token: verified.data.accessToken, userId: verified.data.user.id, workspaceId: verified.data.workspace.id, email };
 }

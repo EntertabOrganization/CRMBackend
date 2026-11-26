@@ -57,6 +57,8 @@ export class SpaSharedRegistry {
           customFields: row.fieldValues as Record<string, TemplateValue> };
       } });
   }
+  private readonly bodies = new WeakMap<NextRequest, string>();
+
   async prepare(context: SharedOwners, request: NextRequest, userId: string, workspaceId: string) {
     this.clear(); this.workspaceId = workspaceId; this.userId = userId;
     const ids = new Set<string>();
@@ -70,7 +72,9 @@ export class SpaSharedRegistry {
       // Body parsing still belongs to the HTTP owner; this clone is only a bounded reference preflight.
       const length = Number(request.headers.get('content-length') ?? 0);
       if (length > 262144) throw new AppError('INVALID_ARGUMENT', 'Request body is too large.', 413);
-      const text = await request.clone().text();
+      // Two-phase routes authorize again after the body was read; the first phase's text is reused.
+      const text = this.bodies.get(request) ?? (request.bodyUsed ? '' : await request.clone().text());
+      this.bodies.set(request, text);
       if (Buffer.byteLength(text) > 262144) throw new AppError('INVALID_ARGUMENT', 'Request body is too large.', 413);
       try { collect(JSON.parse(text || '{}')); } catch { /* HTTP owner returns the malformed-body error. */ }
     }

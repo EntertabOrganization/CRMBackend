@@ -8,6 +8,8 @@ export async function POST(request: NextRequest) {
   return route(async () => {
     rateLimitRequest(request, authRateLimitPolicies.forgotPassword);
     const body = await readJson<{ email: string }>(request);
-    return appContext.auth.forgotPassword(body.email);
+    await appContext.auth.forgotPassword(body.email);
+    // The reset token only travels by email.
+    return { sent: true };
   });
 }

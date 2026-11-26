@@ -2,6 +2,7 @@ import type { PermissionScope, User } from './domain';
 import { AuditService } from './audit-service';
 import { badRequest, conflict, forbidden, notFound } from './errors';
 import type { InMemoryStore } from './store';
+import { requireText } from './validation';
 import { WorkspaceService } from './workspace-service';
 
 export class RoleService {
@@ -22,7 +23,7 @@ export class RoleService {
     const created = {
       id: this.store.id(),
       workspaceId,
-      name: input.name,
+      name: requireText(input.name, 'name'),
       description: input.description ?? null,
       isSystem: false,
       isOwnerRole: false,

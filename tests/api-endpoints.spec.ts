@@ -35,6 +35,10 @@ async function sentMail() {
   return appContext.mailer.sent;
 }
 
+async function mailedToken(email: string) {
+  return [...await sentMail()].reverse().find((item) => item.to === email && item.token)?.token;
+}
+
 async function addGoogleCredential(credential: string, profile: Record<string, unknown>) {
   const fixturePath = process.env.TEST_GOOGLE_PROFILES_FILE;
   if (process.env.API_TEST_BASE_URL && fixturePath) {
@@ -60,7 +64,7 @@ async function register(label: string, domain = 'example.com'): Promise<Session>
     body: { firstName: 'Api', lastName: label, email, password: PASSWORD },
   });
   expect(signup.status).toBe(200);
-  const verified = await api('POST', '/api/v1/auth/verify-email', { body: { token: signup.data.verificationToken } });
+  const verified = await api('POST', '/api/v1/auth/verify-email', { body: { token: await mailedToken(email) } });
   expect(verified.status).toBe(200);
   return {
     token: verified.data.accessToken,
@@ -129,8 +133,9 @@ describe('Auth', () => {
     const created = await api('POST', '/api/v1/auth/signup', { body: { firstName: 'Sign', lastName: 'Up', email, password: PASSWORD } });
     expectOk(created);
     expect(created.data.user.status).toBe('PENDING_VERIFICATION');
-    expect(created.data.verificationToken).toBeTruthy();
-    ctx.signup = { email, token: created.data.verificationToken };
+    expect(Object.keys(created.data)).toEqual(['user']);
+    ctx.signup = { email, token: await mailedToken(email) };
+    expect(ctx.signup.token).toBeTruthy();
 
     expectError(await api('POST', '/api/v1/auth/signup', { body: { firstName: 'Sign', lastName: 'Up', email, password: PASSWORD } }), 409);
     expectError(await api('POST', '/api/v1/auth/signup', { body: { firstName: 'X', lastName: 'Y', email: 'not-an-email', password: PASSWORD } }), 400);
@@ -483,6 +488,61 @@ describe('Partners', () => {
     const replay = await api('POST', '/api/v1/partners/applications/[id]/approve', { token: admin.token, params: { id: ctx.application.id } });
     expectOk(replay);
     expect(replay.data.partnerId).toBe(approved.data.partnerId);
+  });
+});
+
+describe('Account codes, lost reasons and customer deletion over HTTP', () => {
+  it('POST /auth/verify-email accepts the emailed code and commits failed attempts', async () => {
+    const email = `apitest-code-${RUN}@example.com`;
+    expectOk(await api('POST', '/api/v1/auth/signup', { body: { firstName: 'Code', lastName: 'User', email, password: PASSWORD, phone: '+20 100 555 0199', dateOfBirth: '1990-01-31' } }));
+    const { code } = [...await sentMail()].reverse().find((item) => item.to === email && item.code);
+    const wrong = code === '00000' ? '11111' : '00000';
+    expectError(await api('POST', '/api/v1/auth/verify-email', { body: { email, code: wrong } }), 400, 'CODE_INVALID');
+    const { prisma } = await import('@/src/server/prisma-client');
+    expect(await prisma.emailVerificationToken.findFirst({ where: { user: { email } } })).toMatchObject({ codeAttempts: 1 });
+    const verified = await api('POST', '/api/v1/auth/verify-email', { body: { email, code } });
+    expectOk(verified);
+    const me = await api('GET', '/api/v1/auth/me', { token: verified.data.accessToken });
+    expect(me.data.profile).toEqual({ phone: '+20 100 555 0199', dateOfBirth: '1990-01-31' });
+    // A new owner holds explicit grants for the dedicated modules.
+    expectOk(await api('GET', '/api/v1/inventory/[[...path]]', { token: verified.data.accessToken, workspaceId: verified.data.workspace.id, params: { path: ['warehouses'] } }));
+    expectError(await api('POST', '/api/v1/auth/accept-invitation', { token: verified.data.accessToken, body: { token: 'wrong' } }), 400, 'INVITATION_INVALID');
+  });
+
+  it('GET/POST /crm/lost-reasons and PATCH /crm/lost-reasons/[id] manage reasons', async () => {
+    const created = await api('POST', '/api/v1/crm/lost-reasons', authed({ body: { name: `Timing ${RUN}` } }));
+    expectOk(created);
+    expectOk(await api('PATCH', '/api/v1/crm/lost-reasons/[id]', authed({ params: { id: created.data.id }, body: { isActive: false } })));
+    const listed = await api('GET', '/api/v1/crm/lost-reasons', authed());
+    expectOk(listed);
+    expect(listed.data.length).toBeGreaterThan(1);
+    expect(listed.data.map((item: { id: string }) => item.id)).not.toContain(created.data.id);
+  });
+
+  it('GET/POST /seller-companies configure who the workspace sells as', async () => {
+    const company = await api('POST', '/api/v1/crm/companies', authed({ body: { name: `Seller ${RUN}` } }));
+    expectOk(company);
+    const first = await api('POST', '/api/v1/seller-companies', authed({ body: { companyId: company.data.id, isWorkspaceDefault: true } }));
+    expectOk(first);
+    const again = await api('POST', '/api/v1/seller-companies', authed({ body: { companyId: company.data.id, isWorkspaceDefault: true } }));
+    expectOk(again);
+    const listed = await api('GET', '/api/v1/seller-companies', authed());
+    expectOk(listed);
+    expect(listed.data.filter((item: { companyId: string }) => item.companyId === company.data.id)).toMatchObject([{ id: again.data.id, companyName: `Seller ${RUN}`, isWorkspaceDefault: true }]);
+    expectError(await api('POST', '/api/v1/seller-companies', authed({ body: { companyId: MISSING_ID } })), 404);
+  });
+
+  it('DELETE /crm/contacts/[id] and /crm/deals/[id] soft delete, and reads include communications', async () => {
+    const contact = await api('POST', '/api/v1/crm/contacts', authed({ body: { firstName: 'Gone', lastName: `R${RUN}`, communications: [{ type: 'EMAIL', value: `gone-${RUN}@example.com`, isPrimary: true }] } }));
+    expectOk(contact);
+    const detail = await api('GET', '/api/v1/crm/contacts/[id]', authed({ params: { id: contact.data.id } }));
+    expect(detail.data).toMatchObject({ communications: [{ type: 'EMAIL', value: `gone-${RUN}@example.com` }], companies: [] });
+    const deal = await api('POST', '/api/v1/crm/deals', authed({ body: { title: 'Gone deal', contactIds: [contact.data.id], primaryContactId: contact.data.id } }));
+    expectOk(deal);
+    expectError(await api('DELETE', '/api/v1/crm/contacts/[id]', authed({ params: { id: contact.data.id } })), 409);
+    expectOk(await api('DELETE', '/api/v1/crm/deals/[id]', authed({ params: { id: deal.data.id } })));
+    expectError(await api('GET', '/api/v1/crm/deals/[id]', authed({ params: { id: deal.data.id } })), 404);
+    expectOk(await api('DELETE', '/api/v1/crm/contacts/[id]', authed({ params: { id: contact.data.id } })));
   });
 });
 

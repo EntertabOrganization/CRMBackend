@@ -5,12 +5,20 @@ const SECRET_KEYS = new Set([
   'passwordHash',
   'token',
   'tokenHash',
+  'codeHash',
   'refreshToken',
   'accessToken',
   'credential',
   'secret',
   'apiKey',
 ]);
+
+/** Phone and birth date are private to the account owner (see AuthService.me); coworkers and audit rows never get them. */
+function publicMeta(meta: User['meta']): User['meta'] {
+  if (!meta || !('profile' in meta)) return meta;
+  const { profile: _profile, ...rest } = meta;
+  return Object.keys(rest).length ? rest : null;
+}
 
 export function safeUser(user: User): SafeUser {
   return {
@@ -19,7 +27,7 @@ export function safeUser(user: User): SafeUser {
     lastName: user.lastName,
     email: user.email,
     settings: user.settings,
-    meta: user.meta,
+    meta: publicMeta(user.meta),
     status: user.status,
     emailVerifiedAt: user.emailVerifiedAt,
   };

@@ -10,6 +10,8 @@ export async function POST(request: NextRequest) {
     const body = await readJson<Record<string, unknown>>(request);
     const visitorToken = request.cookies.get('site_visitor')?.value;
     const consent = request.cookies.get('site_consent')?.value.split(',').includes('MARKETING');
-    return appContext.auth.signup({ ...body, ...(body.referral === undefined && visitorToken && consent ? { referral: { visitorToken, consent: 'ATTRIBUTION' } } : {}) } as Parameters<typeof appContext.auth.signup>[0]);
+    // The token and code only travel by email. Returning them would let anyone verify an address they do not own.
+    const { user } = await appContext.auth.signup({ ...body, ...(body.referral === undefined && visitorToken && consent ? { referral: { visitorToken, consent: 'ATTRIBUTION' } } : {}) } as Parameters<typeof appContext.auth.signup>[0]);
+    return { user };
   });
 }

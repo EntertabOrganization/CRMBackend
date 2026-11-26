@@ -2,6 +2,7 @@ import type { Department, User } from './domain';
 import { AuditService } from './audit-service';
 import { badRequest, conflict, forbidden, notFound } from './errors';
 import type { InMemoryStore } from './store';
+import { requireText } from './validation';
 import { WorkspaceService } from './workspace-service';
 
 export class DepartmentService {
@@ -10,14 +11,15 @@ export class DepartmentService {
   create(user: User, workspaceId: string, input: { name: string; description?: string | null; parentDepartmentId?: string | null; managerId?: string | null }) {
     const { role } = new WorkspaceService(this.store).assertMembership(user.id, workspaceId);
     if (!role.isOwnerRole) throw forbidden();
+    const name = requireText(input.name, 'name');
     this.validateParent(workspaceId, input.parentDepartmentId ?? null);
-    this.assertSiblingUnique(workspaceId, input.parentDepartmentId ?? null, input.name);
+    this.assertSiblingUnique(workspaceId, input.parentDepartmentId ?? null, name);
     if (input.managerId) this.assertWorkspaceMember(input.managerId, workspaceId);
     const department: Department = {
       id: this.store.id(),
       workspaceId,
       parentDepartmentId: input.parentDepartmentId ?? null,
-      name: input.name,
+      name,
       description: input.description ?? null,
       managerId: input.managerId ?? null,
       isDeleted: false,

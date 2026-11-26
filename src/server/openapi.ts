@@ -30,6 +30,7 @@ const baseDocument = {
     { name: 'CRM Leads' },
     { name: 'CRM Deals' },
     { name: 'CRM Sources' },
+    { name: 'CRM Lost Reasons' },
   ],
   components: {
     securitySchemes: {
@@ -62,7 +63,23 @@ const baseDocument = {
           lastName: { type: 'string' },
           email: { type: 'string', format: 'email' },
           password: { type: 'string', format: 'password' },
+          phone: { type: 'string', description: 'Private to the account owner.' },
+          dateOfBirth: { type: 'string', format: 'date', description: 'Private to the account owner.' },
         },
+      },
+      VerifyEmailInput: {
+        type: 'object',
+        description: 'Either the emailed link token, or the email address with the emailed five-digit code.',
+        properties: {
+          token: { type: 'string' },
+          email: { type: 'string', format: 'email' },
+          code: { type: 'string', pattern: '^\\d{5}$' },
+        },
+      },
+      CrmLostReasonInput: {
+        type: 'object',
+        required: ['name'],
+        properties: { name: { type: 'string', maxLength: 120 }, isActive: { type: 'boolean', description: 'PATCH only.' } },
       },
       SigninInput: {
         type: 'object',
@@ -119,7 +136,7 @@ const baseDocument = {
       },
     },
     '/auth/signup': authPost('Sign up with email and password.', 'SignupInput'),
-    '/auth/verify-email': authPost('Verify email and create the first workspace.', 'TokenInput'),
+    '/auth/verify-email': authPost('Verify email by link token or five-digit code and create the first workspace.', 'VerifyEmailInput'),
     '/auth/resend-verification': authPost('Request a new verification email.', 'EmailInput'),
     '/auth/signin': authPost('Sign in with email and password.', 'SigninInput'),
     '/auth/refresh': authPost('Rotate a refresh token.', 'RefreshTokenInput'),
@@ -199,6 +216,19 @@ const baseDocument = {
     },
     '/crm/companies/{id}/assign': securedAction('CRM Companies', 'Assign company responsibility.'),
     '/crm/companies/{id}/communications': securedAction('CRM Companies', 'Add a company communication.'),
+    '/crm/lost-reasons': collection('CRM Lost Reasons'),
+    '/crm/lost-reasons/{id}': {
+      patch: {
+        tags: ['CRM Lost Reasons'],
+        summary: 'Rename, deactivate or reactivate a lost reason.',
+        security: [{ bearerAuth: [] }],
+        parameters: [pathId()],
+        responses: standardResponses(),
+      },
+    },
+    '/crm/contacts/{id}': resourceDelete('CRM Contacts', 'Soft delete a CRM contact.'),
+    '/crm/deals/{id}': resourceDelete('CRM Deals', 'Soft delete a CRM deal.'),
+    '/auth/accept-invitation': securedPost('Auth', 'Accept a workspace invitation with the emailed token.'),
     '/crm/sources': collection('CRM Sources'),
     '/crm/sources/{id}/deactivate': securedAction('CRM Sources', 'Deactivate a CRM source while keeping historical references.'),
     '/crm/leads': collection('CRM Leads'),
@@ -224,6 +254,10 @@ const baseDocument = {
     '/crm/deals/{id}/transition': securedAction('CRM Deals', 'Transition a deal between stages or pipelines.'),
   },
 } as const;
+
+function resourceDelete(tag: string, summary: string) {
+  return { delete: { tags: [tag], summary, security: [{ bearerAuth: [] }], parameters: [pathId()], responses: standardResponses() } };
+}
 
 function mergePaths<T extends object>(base: T, extra: Record<string, Record<string, unknown>>): T & Record<string, Record<string, unknown>> {
   const merged: Record<string, unknown> = { ...(base as Record<string, unknown>) };

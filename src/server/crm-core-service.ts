@@ -85,6 +85,10 @@ function normalizeCode(value: string) {
   return value.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
 }
 
+function publicCommunication(item: { id: string; type: string; value: string; label?: string | null; isPrimary: boolean }) {
+  return { id: item.id, type: item.type, value: item.value, label: item.label ?? null, isPrimary: item.isPrimary };
+}
+
 export class CrmCoreService {
   constructor(
     private readonly store: InMemoryStore,
@@ -127,7 +131,7 @@ export class CrmCoreService {
     },
   ) {
     this.assertMembership(actor.id, workspaceId);
-    const name = input.name.trim();
+    const name = requireText(input.name, 'name');
     const code = normalizeCode(input.code ?? name);
     if (!name || !code) throw badRequest('CRM_SOURCE_INVALID', 'CRM source name and code are required.');
     if (this.store.state.crmSources.some((source) => source.workspaceId === workspaceId && source.code === code)) {
@@ -518,6 +522,7 @@ export class CrmCoreService {
   softDeleteCompany(actor: User, workspaceId: string, companyId: string) {
     this.assertMembership(actor.id, workspaceId);
     const company = this.activeCompany(workspaceId, companyId);
+    this.assertRecordPermission(actor.id, workspaceId, 'crm.company.delete', company);
     const activeDeal = this.store.state.crmDeals.find((deal) => deal.workspaceId === workspaceId && deal.companyId === companyId && !deal.isDeleted);
     if (activeDeal) {
       throw conflict('CRM_ACTIVE_REFERENCES_EXIST', 'Company is referenced by active deals.');
@@ -699,6 +704,7 @@ export class CrmCoreService {
   softDeleteContact(actor: User, workspaceId: string, contactId: string) {
     this.assertMembership(actor.id, workspaceId);
     const contact = this.activeContact(workspaceId, contactId);
+    this.assertRecordPermission(actor.id, workspaceId, 'crm.contact.delete', contact);
     const activeDealContact = this.store.state.crmDealContacts.find((relation) => {
       const deal = this.store.state.crmDeals.find((item) => item.id === relation.dealId);
       return relation.workspaceId === workspaceId && relation.contactId === contactId && deal && !deal.isDeleted;
@@ -738,7 +744,9 @@ export class CrmCoreService {
 
   softDeleteLead(actor: User, workspaceId: string, leadId: string) {
     this.assertMembership(actor.id, workspaceId);
-    return this.softDeleteRecord(actor, workspaceId, this.activeLead(workspaceId, leadId), 'CrmLead', 'CRM.LEAD.SOFT_DELETED');
+    const lead = this.activeLead(workspaceId, leadId);
+    this.assertRecordPermission(actor.id, workspaceId, 'crm.lead.delete', lead);
+    return this.softDeleteRecord(actor, workspaceId, lead, 'CrmLead', 'CRM.LEAD.SOFT_DELETED');
   }
 
   restoreDeletedLead(actor: User, workspaceId: string, leadId: string) {
@@ -946,6 +954,34 @@ export class CrmCoreService {
       this.storeIdempotentResponse(workspaceId, actor.id, operation, input, idempotencyKey, record);
       return record;
     });
+  }
+
+  /** Adds communications (and, for contacts, the linked companies the actor may read) to records already authorized for the actor. */
+  withContactDetails<T extends { id: string }>(actor: User, workspaceId: string, records: T[]) {
+    const ids = new Set(records.map((record) => record.id));
+    const { crmContactCommunications, crmContactCompanies, crmCompanies } = this.store.state;
+    const communications = crmContactCommunications.filter((item) => item.workspaceId === workspaceId && ids.has(item.contactId));
+    const links = crmContactCompanies
+      .filter((item) => item.workspaceId === workspaceId && ids.has(item.contactId))
+      .sort((a, b) => Number(b.isPrimary) - Number(a.isPrimary) || a.sortOrder - b.sortOrder);
+    const readable = new Map(
+      [...new Set(links.map((item) => item.companyId))]
+        .filter((id) => this.canReadRecord(actor, workspaceId, 'COMPANY', id))
+        .map((id) => [id, crmCompanies.find((company) => company.id === id)!]),
+    );
+    return records.map((record) => ({
+      ...record,
+      communications: communications.filter((item) => item.contactId === record.id).map(publicCommunication),
+      companies: links
+        .filter((item) => item.contactId === record.id && readable.has(item.companyId))
+        .map((item) => ({ relationId: item.id, companyId: item.companyId, name: readable.get(item.companyId)!.name, jobTitle: item.jobTitle ?? null, isPrimary: item.isPrimary })),
+    }));
+  }
+
+  withCompanyDetails<T extends { id: string }>(workspaceId: string, records: T[]) {
+    const ids = new Set(records.map((record) => record.id));
+    const communications = this.store.state.crmCompanyCommunications.filter((item) => item.workspaceId === workspaceId && ids.has(item.companyId));
+    return records.map((record) => ({ ...record, communications: communications.filter((item) => item.companyId === record.id).map(publicCommunication) }));
   }
 
   /** Detail read for any CRM record: normal read permission applies, custom fields are authorized per field. */

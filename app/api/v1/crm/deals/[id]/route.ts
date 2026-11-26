@@ -23,3 +23,11 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     return withFields(actor, 'DEAL', appContext.crmCore.updateRecord(user, workspaceId, 'DEAL', id, await readJson<Record<string, unknown>>(request), idempotencyKeyOf(request)));
   });
 }
+
+export async function DELETE(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+  return route(async () => {
+    const { user, workspaceId } = await requireWorkspaceContext(request);
+    const { id } = await params;
+    return appContext.crmCore.softDeleteDeal(user, workspaceId, id);
+  });
+}

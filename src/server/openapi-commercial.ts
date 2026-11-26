@@ -9,6 +9,7 @@ export const COMMERCIAL_TAGS = [
 const rows: Row[] = [
   ['/invoice-sequences','get','Invoices','List invoice number sequences'], ['/invoice-sequences','post','Invoices','Configure invoice number sequence'],
   ['/commercial-jobs','get','Contact Center','Inspect commercial background jobs'], ['/commercial-jobs/{id}/retry','post','Contact Center','Retry a failed commercial background job'],
+  ['/seller-companies','get','Requisites','List the companies this workspace sells as'], ['/seller-companies','post','Requisites','Enable a seller company'],
   ['/requisite-presets','get','Requisites','List requisite presets'], ['/requisite-presets','post','Requisites','Create requisite preset'], ['/requisite-presets/{id}','patch','Requisites','Update requisite preset'],
   ['/crm/contacts/{id}/requisites','post','Requisites','Create contact requisite'], ['/crm/companies/{id}/requisites','post','Requisites','Create company requisite'],
   ['/requisites','get','Requisites','List requisites'], ['/requisites/{id}','get','Requisites','Get requisite'], ['/requisites/{id}','patch','Requisites','Update requisite'],

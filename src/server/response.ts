@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import type { appContext as ApplicationContext } from './app-context';
-import { AppError, isAppError } from './errors';
+import { AppError, isAppError, isZodError, zodDetails } from './errors';
 import type { ApiFailure, ApiSuccess, PageMeta } from './domain';
 import { claimDueJobsInDb } from './automation/db-claim';
 import { hydrateState, persistState } from './persistence';
@@ -19,9 +19,11 @@ export function ok<T>(data: T, meta: PageMeta | null = null) {
 export function fail(error: unknown, requestId = crypto.randomUUID()) {
   const appError = isAppError(error)
     ? error
+    : isZodError(error)
+      ? new AppError('VALIDATION_FAILED', 'Request validation failed.', 400, zodDetails(error))
     : new AppError('INTERNAL_ERROR', 'Unexpected server error.', 500);
 
-  if (!isAppError(error)) {
+  if (appError.status === 500) {
     console.error(`[${requestId}] Unhandled route error:`, error);
   }
 

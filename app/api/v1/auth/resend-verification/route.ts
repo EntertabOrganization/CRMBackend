@@ -8,6 +8,7 @@ export async function POST(request: NextRequest) {
   return route(async () => {
     rateLimitRequest(request, authRateLimitPolicies.resendVerification);
     const body = await readJson<{ email: string }>(request);
-    return appContext.auth.resendVerification(body.email);
+    await appContext.auth.resendVerification(body.email);
+    return { sent: true };
   });
 }

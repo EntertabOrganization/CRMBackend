@@ -8,7 +8,7 @@ export async function GET(request: NextRequest) {
   return routeWithMeta(async () => {
     const { user, workspaceId, actor } = await requireWorkspaceContext(request);
     const result = appContext.crmCore.listContacts(user, workspaceId, request.nextUrl.searchParams);
-    return { data: appContext.fields.decorate(actor, 'CONTACT', result.data), meta: result.meta };
+    return { data: appContext.crmCore.withContactDetails(user, workspaceId, appContext.fields.decorate(actor, 'CONTACT', result.data)), meta: result.meta };
   });
 }
 
