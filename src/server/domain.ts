@@ -41,6 +41,11 @@ export type RefreshSession = {
   tokenHash: string;
   expiresAt: Date;
   revokedAt?: Date | null;
+  ipAddress?: string | null;
+  userAgent?: string | null;
+  deviceName?: string | null;
+  createdAt?: Date;
+  lastActiveAt?: Date;
   isDeleted: boolean;
 };
 

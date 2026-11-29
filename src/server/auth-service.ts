@@ -25,6 +25,29 @@ type AuthResult = SessionContext & {
   refreshToken: string;
 };
 
+export type SessionClientInfo = {
+  ipAddress?: string | null;
+  userAgent?: string | null;
+};
+
+function describeDevice(ua?: string | null): string {
+  if (!ua) return 'Unknown device';
+  const browser =
+    /Edg\//i.test(ua) ? 'Edge'
+    : /Chrome\//i.test(ua) && !/Chromium/i.test(ua) ? 'Chrome'
+    : /Firefox\//i.test(ua) ? 'Firefox'
+    : /Safari\//i.test(ua) && !/Chrome/i.test(ua) ? 'Safari'
+    : 'Browser';
+  const os =
+    /Windows/i.test(ua) ? 'Windows'
+    : /Mac OS X|Macintosh/i.test(ua) ? 'macOS'
+    : /Android/i.test(ua) ? 'Android'
+    : /iPhone|iPad/i.test(ua) ? 'iOS'
+    : /Linux/i.test(ua) ? 'Linux'
+    : 'Unknown OS';
+  return `${browser} on ${os}`;
+}
+
 const CODE_TTL_MS = 15 * 60 * 1000;
 const MAX_CODE_ATTEMPTS = 5;
 
@@ -33,9 +56,11 @@ export class AuthService {
     private readonly store: InMemoryStore,
     private readonly mailer: MailService,
     private readonly google: GoogleAuthProvider,
+    private readonly ready: () => Promise<void> = async () => {},
   ) {}
 
   async signup(input: { firstName: string; lastName: string; email: string; password: string; phone?: unknown; dateOfBirth?: unknown; referral?: unknown }) {
+    await this.ready();
     const referral = z.strictObject({ visitorToken: z.string().regex(/^[A-Za-z0-9_-]{16,200}$/), consent: z.literal('ATTRIBUTION') }).optional().parse(input.referral);
     requireText(input.firstName, 'firstName');
     requireText(input.lastName, 'lastName');
@@ -85,6 +110,7 @@ export class AuthService {
   }
 
   async verifyEmail(token: string): Promise<AuthResult> {
+    await this.ready();
     const now = new Date();
     const record = await this.findValidToken(this.store.state.emailVerificationTokens, token, now);
     const user = this.store.state.users.find((item) => item.id === record.userId && !item.isDeleted);
@@ -100,6 +126,7 @@ export class AuthService {
    * commit the attempt counter before rejecting the request. Unknown emails look exactly like wrong codes.
    */
   async verifyEmailCode(emailInput: string, code: string): Promise<{ session: AuthResult } | { failure: AppError }> {
+    await this.ready();
     const failure = badRequest('CODE_INVALID', 'The code is wrong or has expired. Request a new code.');
     const email = normalizeEmail(requireEmail(emailInput));
     if (!/^\d{5}$/.test(requireText(code, 'code'))) return { failure };
@@ -139,6 +166,7 @@ export class AuthService {
   }
 
   async resendVerification(emailInput: string) {
+    await this.ready();
     const email = normalizeEmail(requireEmail(emailInput));
     const user = this.store.state.users.find((item) => item.email === email && item.status === 'PENDING_VERIFICATION' && !item.isDeleted);
     if (!user) return { sent: true };
@@ -151,7 +179,8 @@ export class AuthService {
     return { sent: true, verificationToken: token, verificationCode: code };
   }
 
-  async signin(emailInput: string, password: string): Promise<AuthResult> {
+  async signin(emailInput: string, password: string, client?: SessionClientInfo): Promise<AuthResult> {
+    await this.ready();
     const email = normalizeEmail(emailInput);
     const user = this.store.state.users.find((item) => item.email === email);
     const identity = user
@@ -162,17 +191,61 @@ export class AuthService {
       throw unauthorized('Invalid email or password.');
     }
     this.assertCanAuthenticate(user);
-    return this.issueSession(user, undefined, 'AUTH.SIGN_IN_SUCCEEDED');
+    this.assertHasActiveWorkspace(user);
+    return this.issueSession(user, undefined, 'AUTH.SIGN_IN_SUCCEEDED', client);
   }
 
-  async refresh(refreshToken: string): Promise<AuthResult> {
+  async refresh(refreshToken: string, client?: SessionClientInfo): Promise<AuthResult> {
+    await this.ready();
     const now = new Date();
     const session = await this.findValidSession(refreshToken, now);
     const user = this.store.state.users.find((item) => item.id === session.userId);
     if (!user) throw unauthorized('Invalid refresh token.');
     this.assertCanAuthenticate(user);
+    this.assertHasActiveWorkspace(user);
     session.revokedAt = now;
-    return this.issueSession(user, undefined, 'AUTH.REFRESH_ROTATED');
+    return this.issueSession(user, undefined, 'AUTH.REFRESH_ROTATED', client);
+  }
+
+  async listSessions(userId: string, currentRefreshToken?: string) {
+    await this.ready();
+    const now = new Date();
+    const active = this.store.state.refreshSessions.filter(
+      (s) => s.userId === userId && !s.isDeleted && !s.revokedAt && s.expiresAt > now,
+    );
+    const results = [];
+    for (const s of active) {
+      const isCurrent = currentRefreshToken ? await verifyHash(s.tokenHash, currentRefreshToken).catch(() => false) : false;
+      results.push({
+        id: s.id,
+        deviceName: s.deviceName ?? describeDevice(s.userAgent),
+        ipAddress: s.ipAddress ?? 'Unknown IP',
+        userAgent: s.userAgent ?? null,
+        createdAt: s.createdAt ?? null,
+        lastActiveAt: s.lastActiveAt ?? s.createdAt ?? null,
+        expiresAt: s.expiresAt,
+        isCurrent,
+      });
+    }
+    return results.sort((a, b) => Number(b.isCurrent) - Number(a.isCurrent));
+  }
+
+  async revokeSession(userId: string, sessionId: string) {
+    await this.ready();
+    const session = this.store.state.refreshSessions.find(
+      (s) => s.id === sessionId && s.userId === userId && !s.isDeleted,
+    );
+    if (!session) throw notFound('Session');
+    if (!session.revokedAt) {
+      session.revokedAt = new Date();
+      new AuditService(this.store).write({
+        actorUserId: userId,
+        action: 'AUTH.SESSION_REVOKED',
+        entityType: 'RefreshSession',
+        entityId: session.id,
+      });
+    }
+    return { revoked: true, id: session.id };
   }
 
   async logout(refreshToken: string) {
@@ -202,6 +275,7 @@ export class AuthService {
   }
 
   async forgotPassword(emailInput: string) {
+    await this.ready();
     const email = normalizeEmail(requireEmail(emailInput));
     const user = this.store.state.users.find((item) => item.email === email && !item.isDeleted);
     if (!user) return { sent: true };
@@ -225,6 +299,7 @@ export class AuthService {
   }
 
   async resetPassword(token: string, password: string) {
+    await this.ready();
     assertPasswordPolicy(password);
     const record = await this.findValidToken(this.store.state.passwordResetTokens, token, new Date());
     const identity = this.store.state.authIdentities.find((item) => item.userId === record.userId && item.provider === 'LOCAL');
@@ -243,7 +318,8 @@ export class AuthService {
     return { reset: true };
   }
 
-  async googleAuth(credential: string): Promise<AuthResult> {
+  async googleAuth(credential: string, client?: SessionClientInfo): Promise<AuthResult> {
+    await this.ready();
     const profile = await this.google.verifyCredential(credential);
     if (!profile.emailVerified) throw forbidden('Google email must be verified.');
     const email = normalizeEmail(profile.email);
@@ -272,6 +348,7 @@ export class AuthService {
       await new WorkspaceService(this.store).bootstrapFirstWorkspace(user);
     } else {
       this.assertCanAuthenticate(user);
+      this.assertHasActiveWorkspace(user);
       const existing = this.store.state.authIdentities.find((item) => item.userId === user!.id && item.provider === 'GOOGLE');
       if (!existing) {
         this.store.state.authIdentities.push({
@@ -290,7 +367,7 @@ export class AuthService {
         });
       }
     }
-    return this.issueSession(user, undefined, 'AUTH.SIGN_IN_SUCCEEDED');
+    return this.issueSession(user, undefined, 'AUTH.SIGN_IN_SUCCEEDED', client);
   }
 
   me(userId: string) {
@@ -306,15 +383,28 @@ export class AuthService {
     }
   }
 
-  private async issueSession(user: User, workspaceId: string | undefined, action: string): Promise<AuthResult> {
+  private assertHasActiveWorkspace(user: User) {
+    const { workspace, membership, role } = new WorkspaceService(this.store).resolveSession(user);
+    if (!workspace || !membership || !role) {
+      throw forbidden('User must belong to an active workspace to sign in.');
+    }
+  }
+
+  private async issueSession(user: User, workspaceId: string | undefined, action: string, client?: SessionClientInfo): Promise<AuthResult> {
     const refreshToken = newSecretToken();
     const accessToken = await signAccessToken(user.id);
+    const now = new Date();
     this.store.state.refreshSessions.push({
       id: this.store.id(),
       userId: user.id,
       tokenHash: await hashSecret(refreshToken),
-      expiresAt: addDays(new Date(), 30),
+      expiresAt: addDays(now, 30),
       revokedAt: null,
+      ipAddress: client?.ipAddress ?? null,
+      userAgent: client?.userAgent ?? null,
+      deviceName: describeDevice(client?.userAgent),
+      createdAt: now,
+      lastActiveAt: now,
       isDeleted: false,
     });
     if (workspaceId) user.settings = { ...user.settings, lastActiveWorkspaceId: workspaceId };

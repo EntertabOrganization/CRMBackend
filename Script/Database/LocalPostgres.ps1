@@ -136,7 +136,7 @@ function Start-Cluster($settings, [bool]$AllowRebuild) {
   Remove-StalePostmasterPid $settings.Port
   if (Test-PortOccupied $settings.Port) { throw "Port $($settings.Port) is occupied by another process." }
   $logPath = Join-Path $LocalRoot 'postgres-utf8.log'
-  & $PgCtl start -D $DataDir -l $logPath -o "-p $($settings.Port) -h 127.0.0.1" -w -t 600
+  & $PgCtl start -D $DataDir -l $logPath -o "-p $($settings.Port) -h 127.0.0.1 -c fsync=off" -w -t 600
   if ($LASTEXITCODE -eq 0) { return }
   if (-not $AllowRebuild) { throw "PostgreSQL could not start. Inspect $logPath or run 'npm run db:setup' for preserved recovery." }
 
@@ -146,7 +146,7 @@ function Start-Cluster($settings, [bool]$AllowRebuild) {
   Move-Item -LiteralPath $DataDir -Destination $failedPath
   Write-Warning "Recovery failed. The original cluster remains at $preserved and $failedPath. Initializing a clean cluster."
   Initialize-Cluster $settings
-  & $PgCtl start -D $DataDir -l $logPath -o "-p $($settings.Port) -h 127.0.0.1" -w -t 600
+  & $PgCtl start -D $DataDir -l $logPath -o "-p $($settings.Port) -h 127.0.0.1 -c fsync=off" -w -t 600
   Assert-CommandSucceeded 'PostgreSQL startup after clean initialization'
 }
 

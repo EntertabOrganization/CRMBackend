@@ -76,6 +76,7 @@ export class WorkspaceService {
       if (permission.isDeleted || !(PERMISSION_CATALOG as readonly string[]).includes(permission.key)) continue;
       this.store.state.rolePermissions.push({ id: this.store.id(), roleId: role.id, permissionId: permission.id, scope: 'WORKSPACE', isDeleted: false });
     }
+    this.bootstrapDefaultRoles(workspace.id);
     new CrmPipelineService(this.store).bootstrapDefaults(workspace.id);
     new AuditService(this.store).write({
       workspaceId: workspace.id,
@@ -86,6 +87,69 @@ export class WorkspaceService {
       afterData: { id: workspace.id, name: workspace.name },
     });
     return workspace;
+  }
+
+  private bootstrapDefaultRoles(workspaceId: string) {
+    const activePerms = this.store.state.permissions.filter((p) => !p.isDeleted);
+    const defaults: Array<{
+      name: string;
+      description: string;
+      match: (key: string) => boolean;
+    }> = [
+      {
+        name: 'Manager',
+        description: 'Default workspace manager role',
+        match: (key) =>
+          !['workspace.delete', 'workspace.create', 'role.delete', 'partner.billing.manage'].includes(key),
+      },
+      {
+        name: 'Sales Rep',
+        description: 'Default sales representative role',
+        match: (key) =>
+          key.startsWith('crm.lead.') ||
+          key.startsWith('crm.contact.') ||
+          key.startsWith('crm.company.') ||
+          key.startsWith('crm.deal.') ||
+          key === 'crm.pipeline.read' ||
+          key.startsWith('activity.') ||
+          key.startsWith('timeline.') ||
+          ['workspace.read', 'user.read', 'department.read', 'role.read'].includes(key) ||
+          key.endsWith('.read') ||
+          key.endsWith('.view'),
+      },
+      {
+        name: 'Viewer',
+        description: 'Default read-only workspace role',
+        match: (key) =>
+          key.endsWith('.read') || key.endsWith('.view') || key === 'automation.view_logs',
+      },
+    ];
+
+    for (const def of defaults) {
+      if (this.store.state.roles.some((r) => r.workspaceId === workspaceId && r.name === def.name && !r.isDeleted)) {
+        continue;
+      }
+      const createdRole: Role = {
+        id: this.store.id(),
+        workspaceId,
+        name: def.name,
+        description: def.description,
+        isSystem: true,
+        isOwnerRole: false,
+        isDeleted: false,
+      };
+      this.store.state.roles.push(createdRole);
+      for (const perm of activePerms) {
+        if (!def.match(perm.key)) continue;
+        this.store.state.rolePermissions.push({
+          id: this.store.id(),
+          roleId: createdRole.id,
+          permissionId: perm.id,
+          scope: 'WORKSPACE',
+          isDeleted: false,
+        });
+      }
+    }
   }
 
   resolveSession(user: User): SessionContext {

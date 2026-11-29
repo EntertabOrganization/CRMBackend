@@ -66,7 +66,41 @@ export class FakeGoogleAuthProvider implements GoogleAuthProvider {
         profile = undefined;
       }
     }
-    if (!profile) throw unauthorized('Invalid Google credential.');
+    if (!profile) {
+      const googleClientId = process.env.GOOGLE_CLIENT_ID?.trim();
+      if (googleClientId && googleClientId !== 'replace-later' && process.env.NODE_ENV !== 'test') {
+        return new LiveGoogleAuthProvider(googleClientId).verifyCredential(credential);
+      }
+      throw unauthorized('Invalid Google credential.');
+    }
     return profile;
+  }
+}
+
+export class LiveGoogleAuthProvider implements GoogleAuthProvider {
+  constructor(private readonly clientId: string) {}
+
+  async verifyCredential(credential: string): Promise<GoogleProfile> {
+    if (!credential) throw unauthorized('Invalid Google credential.');
+    try {
+      const { createRemoteJWKSet, jwtVerify } = await import('jose');
+      const jwks = createRemoteJWKSet(new URL('https://www.googleapis.com/oauth2/v3/certs'));
+      const { payload } = await jwtVerify(credential, jwks, {
+        issuer: ['https://accounts.google.com', 'accounts.google.com'],
+        audience: this.clientId,
+      });
+      if (typeof payload.sub !== 'string' || typeof payload.email !== 'string') {
+        throw unauthorized('Invalid Google credential.');
+      }
+      return {
+        providerUserId: payload.sub,
+        email: payload.email,
+        emailVerified: Boolean(payload.email_verified),
+        firstName: typeof payload.given_name === 'string' && payload.given_name ? payload.given_name : 'Google',
+        lastName: typeof payload.family_name === 'string' && payload.family_name ? payload.family_name : 'User',
+      };
+    } catch {
+      throw unauthorized('Invalid Google credential.');
+    }
   }
 }

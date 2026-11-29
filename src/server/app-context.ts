@@ -32,9 +32,21 @@ import { BookingNotificationDelivery } from './collab/calendar/booking-notificat
 import { prisma } from './prisma-client';
 import { defaultContentAuthority, type FileContentAuthority } from './collab/files/content-authority';
 import { SpaSharedRegistry } from './spa/shared-registry';
+import { hydrateStoreFromDatabase } from './hydrate-store';
 
 function createAppContext(contentAuthority?: FileContentAuthority) {
   const store = new InMemoryStore();
+  let hydrationPromise: Promise<void> | null = null;
+  const ready = async () => {
+    if (contentAuthority || process.env.NODE_ENV === 'test') return;
+    if (!hydrationPromise) {
+      hydrationPromise = hydrateStoreFromDatabase(store, prisma).catch((err) => {
+        hydrationPromise = null;
+        throw err;
+      });
+    }
+    await hydrationPromise;
+  };
   const mailer = new AccountMailService();
   const google = new FakeGoogleAuthProvider();
   const realtime = new RealtimeHub();
@@ -133,7 +145,8 @@ function createAppContext(contentAuthority?: FileContentAuthority) {
       ports.notifications = port;
       automation.setNotificationPort(port);
     },
-    auth: new AuthService(store, mailer, google),
+    ready,
+    auth: new AuthService(store, mailer, google, ready),
     audit: new AuditService(store),
     users: new UserService(store, mailer),
     workspaces: new WorkspaceService(store),
@@ -151,7 +164,10 @@ const globalState = globalThis as typeof globalThis & {
   __trueAgentAppContext?: AppContext;
 };
 
-export const appContext = globalState.__trueAgentAppContext ??= createAppContext();
+export const appContext =
+  globalState.__trueAgentAppContext && typeof globalState.__trueAgentAppContext.ready === 'function'
+    ? globalState.__trueAgentAppContext
+    : (globalState.__trueAgentAppContext = createAppContext());
 
 export function resetAppContextForTests() {
   // In-memory tests have no database; managed artifacts remain fail-closed unless

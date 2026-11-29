@@ -1,4 +1,4 @@
-const ADMIN_EMAIL = 'Admin@entertab.com';
+const ADMIN_EMAIL = 'admin@entertab.com';
 const ADMIN_PASSWORD = 'Admin@1234';
 const ADMIN_FIRST_NAME = 'EntertabCRM';
 const ADMIN_LAST_NAME = 'Admin';

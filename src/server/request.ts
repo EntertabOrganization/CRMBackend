@@ -41,6 +41,8 @@ export async function readJson<T>(request: NextRequest, maxBytes?: number): Prom
 }
 
 export async function requireUser(request: NextRequest, store: InMemoryStore): Promise<User> {
+  const { appContext } = await import('./app-context');
+  if (typeof appContext?.ready === 'function') await appContext.ready();
   const authorization = request.headers.get('authorization') ?? '';
   const token = authorization.startsWith('Bearer ') ? authorization.slice('Bearer '.length) : '';
   if (!token) throw unauthorized();
@@ -52,4 +54,11 @@ export async function requireUser(request: NextRequest, store: InMemoryStore): P
 
 export function workspaceHeader(request: NextRequest) {
   return request.headers.get('x-workspace-id') ?? undefined;
+}
+
+export function clientInfo(request: NextRequest) {
+  const forwarded = request.headers.get('x-forwarded-for')?.split(',')[0]?.trim();
+  const ipAddress = forwarded || request.headers.get('x-real-ip')?.trim() || '127.0.0.1';
+  const userAgent = request.headers.get('user-agent') || null;
+  return { ipAddress, userAgent };
 }
