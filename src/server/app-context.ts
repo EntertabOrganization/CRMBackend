@@ -164,10 +164,60 @@ const globalState = globalThis as typeof globalThis & {
   __trueAgentAppContext?: AppContext;
 };
 
-export const appContext =
-  globalState.__trueAgentAppContext && typeof globalState.__trueAgentAppContext.ready === 'function'
-    ? globalState.__trueAgentAppContext
-    : (globalState.__trueAgentAppContext = createAppContext());
+/**
+ * Classes behind the context's services. The context is cached on globalThis so it survives
+ * dev hot reloads, but a cached instance keeps its old class: after a service gains a method
+ * (e.g. AuthService.listSessions) routes would call a method that does not exist. Comparing
+ * each class's source text detects such stale instances without treating separate route
+ * bundles of identical code as different.
+ */
+type ServiceClass = abstract new (...args: never[]) => unknown;
+const CONTEXT_CLASSES: Partial<Record<keyof AppContext, ServiceClass>> = {
+  store: InMemoryStore,
+  notifications: NotificationService,
+  bookingNotifications: BookingNotificationDelivery,
+  collab: CollaborationModule,
+  catalog: CatalogModule,
+  automation: AutomationModule,
+  commercialPack: CommercialCaptureContactCenterModule,
+  intelligence: DataIntegrationIntelligenceAnalyticsModule,
+  mailer: AccountMailService,
+  google: FakeGoogleAuthProvider,
+  realtime: RealtimeHub,
+  access: AccessService,
+  fields: FieldEngine,
+  adapters: ActivityAdapterRegistry,
+  activityTypes: ActivityTypeRegistry,
+  activityTypeAdmin: ActivityTypeService,
+  activities: ActivityService,
+  timeline: TimelineService,
+  auth: AuthService,
+  audit: AuditService,
+  users: UserService,
+  workspaces: WorkspaceService,
+  roles: RoleService,
+  departments: DepartmentService,
+  partners: PartnerService,
+  crmCore: CrmCoreService,
+  crm: CrmPipelineService,
+};
+
+function isCurrent(context: AppContext | undefined): context is AppContext {
+  if (!context || typeof context.ready !== 'function' || typeof context.setFilePort !== 'function') return false;
+  return Object.entries(CONTEXT_CLASSES).every(([key, current]) => {
+    const instance = context[key as keyof AppContext] as { constructor?: unknown } | null | undefined;
+    return Boolean(instance) && String(instance!.constructor) === String(current);
+  });
+}
+
+function currentAppContext(): AppContext {
+  const cached = globalState.__trueAgentAppContext;
+  if (isCurrent(cached)) return cached;
+  if (cached) console.info('[app-context] Service code changed since the cached context was built; rebuilding it.');
+  return (globalState.__trueAgentAppContext = createAppContext());
+}
+
+export const appContext = currentAppContext();
 
 export function resetAppContextForTests() {
   // In-memory tests have no database; managed artifacts remain fail-closed unless
