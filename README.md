@@ -25,7 +25,9 @@ npm run db:setup
 npm run dev
 ```
 
-`npm run dev` runs the idempotent database setup automatically. Setup recovers a stopped cluster, verifies stale PID files before removal, snapshots data before recovery, creates the application database, deploys migrations, and seeds the admin role and permissions.
+`npm run dev` regenerates the Prisma client when the schema or client version changes and runs the idempotent database setup before starting Next.js. A second invocation reuses the running backend from the same checkout. If the schema changed while the backend was running, stop it with Ctrl+C before starting it again so Windows can release the Prisma engine.
+
+Database setup recovers a stopped cluster, verifies stale PID files before removal, snapshots data before recovery, creates the application database, deploys migrations, and seeds the admin role and permissions.
 
 Database lifecycle commands:
 
