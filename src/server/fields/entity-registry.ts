@@ -107,6 +107,12 @@ export const COMPANY_SYSTEM_FIELDS: SystemFieldDescriptor[] = [
   f('responsibleUserId', 'Responsible user', 'ENUM', { requirementCapable: false, editable: false }),
 ];
 
+const ESTIMATE_SYSTEM_FIELDS = [
+  f('subject', 'Subject', 'TEXT', { requirementCapable: false }),
+  f('currencyCode', 'Currency', 'TEXT', { editable: false, requirementCapable: false }),
+  f('validUntil', 'Valid until', 'DATE'),
+];
+
 class CrmEntityAdapter implements FieldCapableEntityAdapter {
   constructor(
     readonly entityType: FieldEntityType,
@@ -176,5 +182,6 @@ export function createCrmFieldEntityRegistry(_store: InMemoryStore, access: Acce
     .register(new CrmEntityAdapter('LEAD', 'Lead', true, LEAD_SYSTEM_FIELDS, access))
     .register(new CrmEntityAdapter('CONTACT', 'Contact', false, CONTACT_SYSTEM_FIELDS, access))
     .register(new CrmEntityAdapter('COMPANY', 'Company', false, COMPANY_SYSTEM_FIELDS, access))
-    .register(new CrmEntityAdapter('DEAL', 'Deal', true, DEAL_SYSTEM_FIELDS, access));
+    .register(new CrmEntityAdapter('DEAL', 'Deal', true, DEAL_SYSTEM_FIELDS, access))
+    .register(new CrmEntityAdapter('ESTIMATE', 'Estimate', false, ESTIMATE_SYSTEM_FIELDS, access));
 }

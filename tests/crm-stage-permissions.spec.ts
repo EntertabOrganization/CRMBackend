@@ -26,7 +26,7 @@ function roleWithPermissions(
 
 function leadDefaultStages(app: App, workspaceId: string) {
   const pipeline = app.store.state.crmPipelines.find((item) => item.workspaceId === workspaceId && item.entityType === 'LEAD' && item.isDefault)!;
-  const current = app.store.state.crmStages.find((item) => item.pipelineId === pipeline.id && item.name === 'New')!;
+  const current = app.store.state.crmStages.find((item) => item.pipelineId === pipeline.id && item.isDefault)!;
   const success = app.store.state.crmStages.find((item) => item.pipelineId === pipeline.id && item.semanticType === 'SUCCESS')!;
   return { pipeline, current, success };
 }

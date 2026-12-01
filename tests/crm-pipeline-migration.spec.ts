@@ -10,7 +10,7 @@ describe('CRM pipeline and stage migration', () => {
   it('requires replacement migration for a stage with current records and preserves historical stage IDs', async () => {
     const { app, user, workspace } = await verifiedUser();
     const pipeline = app.store.state.crmPipelines.find((item) => item.workspaceId === workspace.id && item.entityType === 'LEAD' && item.isDefault)!;
-    const newStage = stageByName(app, pipeline.id, 'New');
+    const newStage = stageByName(app, pipeline.id, 'New Lead');
     app.crm.createStage(user, workspace.id, pipeline.id, { name: 'Screening', semanticType: 'PROGRESS' });
     const createdLead = app.crm.createLead(user, workspace.id, { title: 'Stage migration lead' });
 
@@ -34,7 +34,7 @@ describe('CRM pipeline and stage migration', () => {
   it('protects default stage structure while allowing a PROGRESS replacement to become default', async () => {
     const { app, user, workspace } = await verifiedUser();
     const pipeline = app.store.state.crmPipelines.find((item) => item.workspaceId === workspace.id && item.entityType === 'LEAD' && item.isDefault)!;
-    const newStage = stageByName(app, pipeline.id, 'New');
+    const newStage = stageByName(app, pipeline.id, 'New Lead');
     const qualified = stageByName(app, pipeline.id, 'Qualified');
     const screening = app.crm.createStage(user, workspace.id, pipeline.id, { name: 'Screening', semanticType: 'PROGRESS' });
 

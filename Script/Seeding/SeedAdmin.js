@@ -136,25 +136,10 @@ async function seedAdmin(prisma = new PrismaClient()) {
   });
 }
 
+const stageDefinitions = require('../../src/server/crm-default-stages.json');
 const DEFAULT_PIPELINES = [
-  {
-    entityType: 'LEAD',
-    name: 'Default Lead Pipeline',
-    stages: [
-      { name: 'New', semanticType: 'PROGRESS', isDefault: true, position: 10 },
-      { name: 'Qualified', semanticType: 'SUCCESS', position: 20 },
-      { name: 'Disqualified', semanticType: 'FAILURE', position: 30 },
-    ],
-  },
-  {
-    entityType: 'DEAL',
-    name: 'Default Deal Pipeline',
-    stages: [
-      { name: 'New', semanticType: 'PROGRESS', isDefault: true, position: 10 },
-      { name: 'Won', semanticType: 'SUCCESS', position: 20 },
-      { name: 'Lost', semanticType: 'FAILURE', position: 30 },
-    ],
-  },
+  { entityType: 'LEAD', name: 'Default Lead Pipeline', stages: stageDefinitions.LEAD },
+  { entityType: 'DEAL', name: 'Default Deal Pipeline', stages: stageDefinitions.DEAL },
 ];
 
 // Mirrors CrmPipelineService.bootstrapDefaults so the seeded workspace can create Leads and Deals.
@@ -175,13 +160,11 @@ async function seedDefaultPipelines(tx, workspaceId) {
       },
     });
     await tx.crmStage.createMany({
-      data: definition.stages.map((stage) => ({
+      data: definition.stages.map((stage, index) => ({
         workspaceId,
         pipelineId: pipeline.id,
-        name: stage.name,
-        position: stage.position,
-        semanticType: stage.semanticType,
-        isDefault: Boolean(stage.isDefault),
+        ...stage,
+        position: (index + 1) * 10,
       })),
     });
   }

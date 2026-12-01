@@ -17,13 +17,19 @@ import { badRequest, conflict, forbidden, notFound } from './errors';
 import { requireText } from './validation';
 import type { InMemoryStore } from './store';
 import type { FieldEngine } from './fields/field-engine';
+import stageDefinitions from './crm-default-stages.json';
+import { assertPipelineAccess, pipelineAccess, type PipelineAction } from './crm-pipeline-access';
+import { scopeCoversUser } from './workspace-scope';
 
 type StageInput = {
   name: string;
+  description?: string;
+  color?: string;
   semanticType: CrmStageSemanticType;
   isDefault?: boolean;
   position?: number;
 };
+const defaultCrmStages = stageDefinitions as Record<CrmPipelineEntityType, StageInput[]>;
 
 type TransitionInput = {
   expectedVersion: number;
@@ -58,6 +64,7 @@ type CommunicationInput = {
 };
 
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
+const PIPELINE_ACTIONS = ['read', 'update', 'create', 'delete', 'assign', 'transition', 'convert', 'import', 'export'] as const;
 
 type RequiredFieldRule = {
   field: string;
@@ -130,16 +137,8 @@ export class CrmPipelineService {
   }
 
   bootstrapDefaults(workspaceId: string) {
-    const lead = this.defaultPipeline(workspaceId, 'LEAD', 'Default Lead Pipeline', [
-      { name: 'New', semanticType: 'PROGRESS', isDefault: true, position: 10 },
-      { name: 'Qualified', semanticType: 'SUCCESS', position: 20 },
-      { name: 'Disqualified', semanticType: 'FAILURE', position: 30 },
-    ]);
-    const deal = this.defaultPipeline(workspaceId, 'DEAL', 'Default Deal Pipeline', [
-      { name: 'New', semanticType: 'PROGRESS', isDefault: true, position: 10 },
-      { name: 'Won', semanticType: 'SUCCESS', position: 20 },
-      { name: 'Lost', semanticType: 'FAILURE', position: 30 },
-    ]);
+    const lead = this.defaultPipeline(workspaceId, 'LEAD', 'Default Lead Pipeline', defaultCrmStages.LEAD);
+    const deal = this.defaultPipeline(workspaceId, 'DEAL', 'Default Deal Pipeline', defaultCrmStages.DEAL);
     this.bootstrapLostReasons(workspaceId);
     return { lead, deal };
   }
@@ -149,6 +148,43 @@ export class CrmPipelineService {
     for (const name of DEFAULT_LOST_REASONS) {
       this.store.state.crmLostReasons.push({ id: this.store.id(), workspaceId, name, isActive: true, isSystem: true });
     }
+  }
+
+  getPipelineAccess(actor: User, workspaceId: string, pipelineId: string) {
+    this.assertPipelineManager(actor.id, workspaceId);
+    const pipeline = this.activePipeline(workspaceId, pipelineId);
+    const access = pipelineAccess(pipeline);
+    const prefix = `crm.${pipeline.entityType.toLowerCase()}.`;
+    const permissions = new Map(this.store.state.permissions.filter((permission) =>
+      permission.key.startsWith(prefix) || permission.key === 'import.create' || permission.key === 'export.create')
+      .map((permission) => [permission.id, permission.key.startsWith(prefix) ? permission.key.slice(prefix.length) : permission.key.split('.')[0]]));
+    return this.store.state.roles
+      .filter((role) => role.workspaceId === workspaceId && !role.isDeleted)
+      .map((role) => {
+        const inherited = Object.fromEntries(this.store.state.rolePermissions
+          .filter((permission) => permission.roleId === role.id && !permission.isDeleted && permissions.has(permission.permissionId))
+          .map((permission) => [permissions.get(permission.permissionId)!, permission.scope]));
+        return { id: role.id, name: role.name, owner: role.isOwnerRole, access: access[role.id] ?? {}, inherited };
+      });
+  }
+
+  setPipelineAccess(actor: User, workspaceId: string, pipelineId: string, roleId: string, input: Record<string, unknown>) {
+    this.assertPipelineManager(actor.id, workspaceId);
+    const pipeline = this.activePipeline(workspaceId, pipelineId);
+    if (!this.store.state.roles.some((role) => role.id === roleId && role.workspaceId === workspaceId && !role.isDeleted && !role.isOwnerRole)) {
+      throw notFound('Workspace role');
+    }
+    const allowed = ['INHERIT', 'NONE', 'OWN', 'DEPARTMENT', 'DEPARTMENT_TREE', 'WORKSPACE'];
+    if (!input || typeof input !== 'object' || Array.isArray(input) || Object.entries(input).some(([action, scope]) =>
+      !PIPELINE_ACTIONS.includes(action as PipelineAction) || typeof scope !== 'string' || !allowed.includes(scope))) {
+      throw badRequest('CRM_PIPELINE_ACCESS_INVALID', 'Invalid pipeline access scope.');
+    }
+    const before = { ...pipeline };
+    pipeline.roleAccess = { ...pipelineAccess(pipeline), [roleId]: input };
+    pipeline.updatedAt = now();
+    pipeline.version++;
+    new AuditService(this.store).write({ workspaceId, actorUserId: actor.id, action: 'CRM.PIPELINE.ACCESS_UPDATED', entityType: 'CrmPipeline', entityId: pipeline.id, beforeData: before, afterData: pipeline });
+    return { id: roleId, access: input };
   }
 
   listLostReasons(actor: User, workspaceId: string, includeInactive = false) {
@@ -271,6 +307,9 @@ export class CrmPipelineService {
       transitionRulesEnabled: Boolean(input.transitionRulesEnabled),
     });
     const stages = this.buildStages(workspaceId, pipeline.id, input.stages);
+    if (new Set(stages.map((stage) => normalizeName(stage.name))).size !== stages.length) {
+      throw badRequest('CRM_DUPLICATE_STAGE_NAME', 'Each stage must have a distinct name.');
+    }
     this.validatePipelineCanBecomeActive(workspaceId, pipeline, stages);
     if (pipeline.isDefault) this.clearDefaultPipeline(workspaceId, pipeline.entityType);
     this.store.state.crmPipelines.push(pipeline);
@@ -296,14 +335,30 @@ export class CrmPipelineService {
   createStage(actor: User, workspaceId: string, pipelineId: string, input: StageInput) {
     this.assertPipelineManager(actor.id, workspaceId);
     const pipeline = this.activePipeline(workspaceId, pipelineId);
-    const stage = this.buildStage(workspaceId, pipeline.id, input, this.store.state.crmStages.length + 1);
     const siblings = this.store.state.crmStages.filter((item) => item.pipelineId === pipeline.id && item.isActive);
+    const firstTerminal = siblings.filter((item) => item.semanticType !== 'PROGRESS')
+      .reduce((min, item) => Math.min(min, item.position), Infinity);
+    const lastProgress = siblings.reduce((max, item) =>
+      item.position < firstTerminal ? Math.max(max, item.position) : max, 0);
+    const stage = this.buildStage(workspaceId, pipeline.id, input, 1);
+    if (input.position === undefined) stage.position = lastProgress + 1;
     this.validateStageNameUnique(pipeline.id, stage.name);
-    this.validatePipelineCanBecomeActive(workspaceId, pipeline, [...siblings, stage]);
+    const previousDefault = stage.isDefault ? siblings.find((item) => item.isDefault) : undefined;
+    this.validatePipelineCanBecomeActive(workspaceId, pipeline, [...siblings.map((item) =>
+      item.id === previousDefault?.id ? { ...item, isDefault: false } : item), stage]);
+    if (input.position === undefined && stage.position >= firstTerminal) {
+      for (const sibling of siblings) {
+        if (sibling.position < stage.position) continue;
+        sibling.position++;
+        sibling.updatedAt = now();
+        sibling.version++;
+      }
+    }
     if (stage.isDefault) this.clearDefaultStage(pipeline.id);
     this.store.state.crmStages.push(stage);
     pipeline.updatedAt = now();
     pipeline.version += 1;
+    new AuditService(this.store).write({ workspaceId, actorUserId: actor.id, action: 'CRM.STAGE.CREATED', entityType: 'CrmStage', entityId: stage.id, afterData: stage });
     return stage;
   }
 
@@ -311,7 +366,7 @@ export class CrmPipelineService {
     actor: User,
     workspaceId: string,
     stageId: string,
-    input: Partial<Pick<CrmStage, 'name' | 'position' | 'semanticType' | 'isDefault' | 'isActive'>>,
+    input: Partial<Pick<CrmStage, 'name' | 'position' | 'semanticType' | 'isDefault' | 'isActive' | 'color' | 'description'>>,
   ) {
     this.assertPipelineManager(actor.id, workspaceId);
     const stage = this.store.state.crmStages.find((item) => item.id === stageId && item.workspaceId === workspaceId);
@@ -329,6 +384,21 @@ export class CrmPipelineService {
     if (nextStage.isDefault) this.clearDefaultStage(pipeline.id, stage.id);
     Object.assign(stage, nextStage);
     return stage;
+  }
+
+  renamePipeline(actor: User, workspaceId: string, id: string, name: string) {
+    this.assertPipelineManager(actor.id, workspaceId);
+    const pipeline = this.activePipeline(workspaceId, id);
+    const normalizedName = normalizeName(name);
+    if (!normalizedName) throw badRequest('CRM_INVALID_PIPELINE', 'Pipeline name is required.');
+    if (this.store.state.crmPipelines.some((item) => item.id !== id && item.workspaceId === workspaceId &&
+        item.entityType === pipeline.entityType && item.isActive && item.normalizedName === normalizedName)) {
+      throw conflict('CRM_PIPELINE_NAME_EXISTS', 'Pipeline name already exists for this workspace and entity type.');
+    }
+    const before = { name: pipeline.name };
+    Object.assign(pipeline, { name: name.trim(), normalizedName, updatedAt: now(), version: pipeline.version + 1 });
+    new AuditService(this.store).write({ workspaceId, actorUserId: actor.id, action: 'CRM.PIPELINE.RENAMED', entityType: 'CrmPipeline', entityId: id, beforeData: before, afterData: { name: pipeline.name } });
+    return { id, name: pipeline.name };
   }
 
   setStagePermission(
@@ -561,6 +631,7 @@ export class CrmPipelineService {
     this.assertActiveSource(workspaceId, input.sourceId ?? null);
     this.assertNoDuplicateLeadCommunications(workspaceId, input.communications ?? [], Boolean(input.forceCreate));
     const { pipeline, stage } = this.resolvePipelineAndStage(workspaceId, 'LEAD', input.pipelineId, input.stageId);
+    assertPipelineAccess(this.store, actor.id, workspaceId, pipeline.id, input.responsibleUserId ?? actor.id, 'create');
     const record: CrmLead = {
       id: this.store.id(),
       workspaceId,
@@ -705,6 +776,7 @@ export class CrmPipelineService {
       throw badRequest('CRM_PRIMARY_RELATION_REPLACEMENT_REQUIRED', 'Primary deal contact must be included in contactIds.');
     }
     const { pipeline, stage } = this.resolvePipelineAndStage(workspaceId, 'DEAL', input.pipelineId, input.stageId);
+    assertPipelineAccess(this.store, actor.id, workspaceId, pipeline.id, input.responsibleUserId ?? actor.id, 'create');
     const record: CrmDeal = {
       id: this.store.id(),
       workspaceId,
@@ -819,6 +891,7 @@ export class CrmPipelineService {
     const currentStage = this.activeStage(workspaceId, record.stageId);
     const targetPipelineId = input.targetPipelineId ?? record.pipelineId;
     const targetPipeline = this.activePipeline(workspaceId, targetPipelineId);
+    assertPipelineAccess(this.store, actor.id, workspaceId, targetPipeline.id, record.responsibleUserId, 'transition');
     if (targetPipeline.entityType !== entityType) {
       throw badRequest('CRM_PIPELINE_ENTITY_TYPE_MISMATCH', 'Target pipeline does not match the CRM record type.');
     }
@@ -960,6 +1033,8 @@ export class CrmPipelineService {
       workspaceId,
       pipelineId,
       name: input.name.trim(),
+      description: input.description?.trim() || null,
+      color: typeof input.color === 'string' && /^#[0-9a-f]{6}$/i.test(input.color) ? input.color : null,
       position: input.position ?? index * 10,
       semanticType: input.semanticType,
       isDefault: Boolean(input.isDefault),
@@ -1389,10 +1464,9 @@ export class CrmPipelineService {
   }
 
   private assertRecordPermission(userId: string, workspaceId: string, permissionKey: string, record: CrmLead | CrmDeal) {
+    assertPipelineAccess(this.store, userId, workspaceId, record.pipelineId, record.responsibleUserId, permissionKey.split('.')[2] as PipelineAction);
     const scope = this.permissionScope(userId, workspaceId, permissionKey);
-    if (scope === 'WORKSPACE') return;
-    if (scope === 'OWN' && record.responsibleUserId === userId) return;
-    throw forbidden();
+    if (!scopeCoversUser(this.store, scope, userId, record.responsibleUserId, workspaceId)) throw forbidden();
   }
 
   private permissionScope(userId: string, workspaceId: string, permissionKey: string): PermissionScope {

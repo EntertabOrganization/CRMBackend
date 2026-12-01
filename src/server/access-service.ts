@@ -1,6 +1,8 @@
-import type { CrmRecordEntityType, PermissionScope, Role, User, Workspace, WorkspaceMembership } from './domain';
+import type { PermissionScope, Role, User, Workspace, WorkspaceMembership } from './domain';
 import { forbidden, notFound } from './errors';
 import type { InMemoryStore } from './store';
+import { canAccessPipeline } from './crm-pipeline-access';
+import { scopeCoversUser, userDepartments } from './workspace-scope';
 
 const SCOPE_RANK: Record<PermissionScope, number> = { OWN: 1, DEPARTMENT: 2, DEPARTMENT_TREE: 3, WORKSPACE: 4 };
 
@@ -78,36 +80,11 @@ export class AccessService {
 
   /** Does the scope cover a record whose responsible/owning user is `targetUserId`? */
   scopeCoversUser(scope: PermissionScope, actorUserId: string, targetUserId: string | null | undefined, workspaceId: string) {
-    if (scope === 'WORKSPACE') return true;
-    if (!targetUserId) return false;
-    if (targetUserId === actorUserId) return true;
-    if (scope === 'OWN') return false;
-    const actorDepartments = this.userDepartments(workspaceId, actorUserId);
-    const targetDepartments = this.userDepartments(workspaceId, targetUserId);
-    if (scope === 'DEPARTMENT') {
-      return [...actorDepartments].some((id) => targetDepartments.has(id));
-    }
-    const reachable = new Set<string>();
-    for (const id of actorDepartments) this.collectDescendants(workspaceId, id, reachable);
-    return [...reachable].some((id) => targetDepartments.has(id));
+    return scopeCoversUser(this.store, scope, actorUserId, targetUserId, workspaceId);
   }
 
   userDepartments(workspaceId: string, userId: string): Set<string> {
-    return new Set(
-      this.store.state.departmentMembers
-        .filter((item) => item.workspaceId === workspaceId && item.userId === userId && !item.isDeleted)
-        .map((item) => item.departmentId),
-    );
-  }
-
-  private collectDescendants(workspaceId: string, departmentId: string, into: Set<string>) {
-    if (into.has(departmentId)) return;
-    into.add(departmentId);
-    for (const child of this.store.state.departments) {
-      if (child.workspaceId === workspaceId && !child.isDeleted && child.parentDepartmentId === departmentId) {
-        this.collectDescendants(workspaceId, child.id, into);
-      }
-    }
+    return userDepartments(this.store, workspaceId, userId);
   }
 
   // ---- CRM record access (mirrors CrmCoreService) ------------------------------------------------------------
@@ -120,6 +97,8 @@ export class AccessService {
         return s.crmLeads.find((item) => item.id === entityId && item.workspaceId === workspaceId && !item.isDeleted);
       case 'DEAL':
         return s.crmDeals.find((item) => item.id === entityId && item.workspaceId === workspaceId && !item.isDeleted);
+      case 'ESTIMATE':
+        return s.estimates.find((item) => item.id === entityId && item.workspaceId === workspaceId);
       case 'CONTACT':
         return s.crmContacts.find((item) => item.id === entityId && item.workspaceId === workspaceId && !item.isDeleted);
       case 'COMPANY':
@@ -129,7 +108,8 @@ export class AccessService {
     }
   }
 
-  private crmPermissionKey(entityType: CrmRecordEntityType, action: 'read' | 'update' | 'create') {
+  private crmPermissionKey(entityType: string, action: 'read' | 'update' | 'create') {
+    if (entityType === 'ESTIMATE') return `estimate.${action}`;
     return `crm.${entityType.toLowerCase()}.${action}`;
   }
 
@@ -137,11 +117,11 @@ export class AccessService {
     const owner = this.recordOwners.get(entityType); if (owner) return owner.allowed(actor, entityId, action);
     const record = this.crmRecord(actor.workspaceId, entityType, entityId);
     if (!record) return false;
-    const scope = this.scopeFor(actor, this.crmPermissionKey(entityType as CrmRecordEntityType, action));
-    if (scope) {
-      if (scope === 'WORKSPACE') return true;
-      if (scope === 'OWN' && record.responsibleUserId === actor.user.id) return true;
-    }
+    if ('pipelineId' in record && typeof record.pipelineId === 'string' &&
+        !canAccessPipeline(this.store, actor.user.id, actor.workspaceId, record.pipelineId, record.responsibleUserId, action)) return false;
+    const scope = this.scopeFor(actor, this.crmPermissionKey(entityType, action));
+    if (scope && this.scopeCoversUser(scope, actor.user.id, record.responsibleUserId, actor.workspaceId)) return true;
+    if (entityType === 'ESTIMATE') return false;
     if (action === 'read') {
       return this.store.state.crmRecordObservers.some(
         (observer) =>
@@ -155,6 +135,6 @@ export class AccessService {
   }
 
   canCreateCrmRecord(actor: ActorContext, entityType: string) {
-    return this.scopeFor(actor, this.crmPermissionKey(entityType as CrmRecordEntityType, 'create')) !== null;
+    return this.scopeFor(actor, this.crmPermissionKey(entityType, 'create')) !== null;
   }
 }

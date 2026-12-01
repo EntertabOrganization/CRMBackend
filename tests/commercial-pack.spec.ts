@@ -17,6 +17,23 @@ async function commercialFixture() {
 }
 
 describe('TrueCRM commercial, capture and contact center implementation',()=>{
+  it('stores estimate custom values through the commercial record lifecycle', async () => {
+    const f = await commercialFixture();
+    f.app.fields.definitions.create(f.user, f.workspace.id, {
+      entityType: 'ESTIMATE', label: 'Review note', code: 'review_note', fieldType: 'TEXT',
+    });
+    const estimate = f.app.commercialPack.commerce.createEstimate(f.actor, {
+      subject: 'Custom-field estimate', stageId: 'draft', sellerCompanyId: f.seller.id,
+      customerCompanyId: f.buyer.id, currencyCode: 'USD',
+      lines: [{ description: 'Service', quantity: '1', unitPrice: '5' }],
+      customFields: { review_note: 'Prepare review' },
+    });
+    const read = () => f.app.fields.decorate(f.actor, 'ESTIMATE', [estimate])[0].customFields;
+    expect(read()).toEqual({ review_note: 'Prepare review' });
+    f.app.commercialPack.commerce.updateEstimate(f.actor, estimate.id, { customFields: { review_note: 'Reviewed' } });
+    expect(read()).toEqual({ review_note: 'Reviewed' });
+  });
+
   it('enforces presets, tenant chains, dedicated bank permission and immutable snapshots',async()=>{const f=await commercialFixture();
     await expectAppError(()=>f.app.commercialPack.requisites.create(f.actor,'COMPANY',f.buyer.id,{presetId:f.preset.id,name:'bad',values:{legalName:'Missing tax'}}),'REQUISITE_INVALID');
     await expectAppError(()=>f.app.commercialPack.requisites.create(f.actor,'COMPANY',f.buyer.id,{presetId:f.preset.id,name:'bad type',values:{legalName:123,taxId:'B-2'}}),'REQUISITE_INVALID');

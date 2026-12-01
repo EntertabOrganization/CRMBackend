@@ -1,0 +1,20 @@
+{
+  "LEAD": [
+    {"name":"New Lead","description":"Newly registered lead with no action taken.","color":"#a8aebd","semanticType":"PROGRESS","isDefault":true},
+    {"name":"Contacting","description":"Sales representative is attempting to reach the lead.","color":"#75b8ff","semanticType":"PROGRESS"},
+    {"name":"Contacted","description":"Successful communication with the lead.","color":"#bea4ff","semanticType":"PROGRESS"},
+    {"name":"Qualifying","description":"Evaluating needs, budget, interest and purchase readiness.","color":"#ffba71","semanticType":"PROGRESS"},
+    {"name":"Qualified","description":"Lead is suitable and ready to become a deal.","color":"#7bd8a3","semanticType":"SUCCESS"},
+    {"name":"Disqualified","description":"Lead is unsuitable or has no sales potential.","color":"#ff979d","semanticType":"FAILURE"}
+  ],
+  "DEAL": [
+    {"name":"New Deal","description":"A new qualified sales opportunity.","color":"#ffc800","semanticType":"PROGRESS","isDefault":true},
+    {"name":"Needs Analysis","description":"Understanding customer requirements.","color":"#82baff","semanticType":"PROGRESS"},
+    {"name":"Presentation / Demo","description":"Presenting the product or service.","color":"#bea4ff","semanticType":"PROGRESS"},
+    {"name":"Proposal Sent","description":"Quotation or commercial proposal submitted.","color":"#ffba71","semanticType":"PROGRESS"},
+    {"name":"Negotiation","description":"Discussing pricing, requirements and terms.","color":"#ffdb67","semanticType":"PROGRESS"},
+    {"name":"Awaiting Confirmation","description":"Waiting for final approval or contract signature.","color":"#8fd9dd","semanticType":"PROGRESS"},
+    {"name":"Closed Won","description":"Successfully completed sale.","color":"#7bd8a3","semanticType":"SUCCESS"},
+    {"name":"Closed Lost","description":"Unsuccessful sales opportunity.","color":"#ff979d","semanticType":"FAILURE"}
+  ]
+}

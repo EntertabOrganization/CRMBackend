@@ -2811,6 +2811,11 @@ model RefreshSession {
   tokenHash String    @map("token_hash")
   expiresAt DateTime  @map("expires_at")
   revokedAt DateTime? @map("revoked_at")
+  ipAddress String?   @map("ip_address")
+  userAgent String?   @map("user_agent")
+  deviceName String?  @map("device_name")
+  createdAt DateTime  @default(now()) @map("created_at")
+  lastActiveAt DateTime @default(now()) @map("last_active_at")
   isDeleted Boolean   @default(false) @map("is_deleted")
   user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
 
@@ -2857,6 +2862,7 @@ model Workspace {
   memberships      WorkspaceMembership[]
   roles            Role[]
   departments      Department[]
+  teams            WorkspaceTeam[]
   invitations      WorkspaceInvitation[]
   auditLogs        AuditLog[]
   partnerRelations PartnerWorkspaceRelation[]
@@ -2878,9 +2884,49 @@ model WorkspaceMembership {
   workspace   Workspace        @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   user        User             @relation(fields: [userId], references: [id], onDelete: Cascade)
   role        Role             @relation(fields: [roleId], references: [id], onDelete: Restrict)
+  teamMemberships WorkspaceTeamMember[]
 
   @@unique([workspaceId, userId])
   @@map("workspace_memberships")
+}
+
+model WorkspaceTeam {
+  id          String @id @default(uuid()) @db.Uuid
+  workspaceId String @map("workspace_id") @db.Uuid
+  name        String
+  description String?
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  parents     WorkspaceTeamEdge[] @relation("TeamChild")
+  children    WorkspaceTeamEdge[] @relation("TeamParent")
+  members     WorkspaceTeamMember[]
+
+  @@unique([workspaceId, id])
+  @@index([workspaceId, name, id])
+  @@map("workspace_teams")
+}
+
+model WorkspaceTeamEdge {
+  workspaceId String @map("workspace_id") @db.Uuid
+  parentId    String @map("parent_id") @db.Uuid
+  childId     String @map("child_id") @db.Uuid
+  parent      WorkspaceTeam @relation("TeamParent", fields: [workspaceId, parentId], references: [workspaceId, id], onDelete: Cascade)
+  child       WorkspaceTeam @relation("TeamChild", fields: [workspaceId, childId], references: [workspaceId, id], onDelete: Cascade)
+
+  @@id([workspaceId, parentId, childId])
+  @@index([workspaceId, childId, parentId])
+  @@map("workspace_team_edges")
+}
+
+model WorkspaceTeamMember {
+  workspaceId String @map("workspace_id") @db.Uuid
+  teamId      String @map("team_id") @db.Uuid
+  userId      String @map("user_id") @db.Uuid
+  team        WorkspaceTeam @relation(fields: [workspaceId, teamId], references: [workspaceId, id], onDelete: Cascade)
+  membership  WorkspaceMembership @relation(fields: [workspaceId, userId], references: [workspaceId, userId], onDelete: Cascade)
+
+  @@id([workspaceId, teamId, userId])
+  @@index([workspaceId, userId])
+  @@map("workspace_team_members")
 }
 
 model WorkspaceInvitation {
@@ -3110,6 +3156,7 @@ model CrmPipeline {
   isDefault              Boolean               @default(false) @map("is_default")
   isActive               Boolean               @default(true) @map("is_active")
   transitionRulesEnabled Boolean               @default(false) @map("transition_rules_enabled")
+  roleAccess             Json                  @default("{}") @map("role_access")
   createdAt              DateTime              @default(now()) @map("created_at")
   updatedAt              DateTime              @updatedAt @map("updated_at")
   version                Int                   @default(1)
@@ -3125,6 +3172,8 @@ model CrmStage {
   workspaceId  String               @map("workspace_id") @db.Uuid
   pipelineId   String               @map("pipeline_id") @db.Uuid
   name         String
+  description  String?
+  color        String?
   position     Int
   semanticType CrmStageSemanticType @map("semantic_type")
   isDefault    Boolean              @default(false) @map("is_default")

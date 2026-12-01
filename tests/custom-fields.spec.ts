@@ -43,6 +43,16 @@ describe('Custom Fields - definitions, types and values', () => {
     expect([contact.code, company.code, foreign.code]).toEqual(['region', 'region', 'region']);
   });
 
+  it('keeps the five CRM custom field directories scoped to their record types', async () => {
+    const t = await fullApp();
+    const types = ['CONTACT', 'LEAD', 'DEAL', 'COMPANY', 'ESTIMATE'];
+    for (const entityType of types) create(t, { entityType, label: 'Category', fieldType: 'TEXT' });
+    for (const entityType of types) {
+      const result = t.app.fields.definitions.list(t.user, t.workspace.id, new URLSearchParams({ entityType }));
+      expect(result.data.map((field) => field.entityType)).toEqual([entityType]);
+    }
+  });
+
   it('supports all locked initial field types including FILE and ADDRESS', async () => {
     const t = await fullApp();
     const specs: Array<Record<string, unknown>> = [

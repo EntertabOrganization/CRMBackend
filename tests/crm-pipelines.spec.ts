@@ -7,6 +7,18 @@ function stageByName(app: Awaited<ReturnType<typeof verifiedUser>>['app'], pipel
 }
 
 describe('CRM pipeline engine', () => {
+  it('inserts a new progress stage before closing stages and can make it the starting stage', async () => {
+    const { app, user, workspace } = await verifiedUser();
+    const pipeline = app.crm.listPipelines(user, workspace.id, 'DEAL').find((item) => item.isDefault)!;
+    const stage = app.crm.createStage(user, workspace.id, pipeline.id, {
+      name: 'Review', semanticType: 'PROGRESS', isDefault: true, color: '#3498db', description: 'Internal review',
+    });
+    expect(stage).toMatchObject({ color: '#3498db', description: 'Internal review', isDefault: true });
+    const siblings = app.store.state.crmStages.filter((item) => item.pipelineId === pipeline.id);
+    expect(siblings.filter((item) => item.isDefault).map((item) => item.id)).toEqual([stage.id]);
+    expect(siblings.filter((item) => item.semanticType !== 'PROGRESS').every((item) => item.position > stage.position)).toBe(true);
+  });
+
   it('bootstraps valid default Lead and Deal pipelines for every new workspace', async () => {
     const { app, workspace } = await verifiedUser();
 
@@ -20,14 +32,22 @@ describe('CRM pipeline engine', () => {
     expect(leadPipeline?.name).toBe('Default Lead Pipeline');
     expect(dealPipeline?.name).toBe('Default Deal Pipeline');
     expect(app.store.state.crmStages.filter((stage) => stage.pipelineId === leadPipeline?.id).map((stage) => [stage.name, stage.semanticType, stage.isDefault])).toEqual([
-      ['New', 'PROGRESS', true],
+      ['New Lead', 'PROGRESS', true],
+      ['Contacting', 'PROGRESS', false],
+      ['Contacted', 'PROGRESS', false],
+      ['Qualifying', 'PROGRESS', false],
       ['Qualified', 'SUCCESS', false],
       ['Disqualified', 'FAILURE', false],
     ]);
     expect(app.store.state.crmStages.filter((stage) => stage.pipelineId === dealPipeline?.id).map((stage) => [stage.name, stage.semanticType, stage.isDefault])).toEqual([
-      ['New', 'PROGRESS', true],
-      ['Won', 'SUCCESS', false],
-      ['Lost', 'FAILURE', false],
+      ['New Deal', 'PROGRESS', true],
+      ['Needs Analysis', 'PROGRESS', false],
+      ['Presentation / Demo', 'PROGRESS', false],
+      ['Proposal Sent', 'PROGRESS', false],
+      ['Negotiation', 'PROGRESS', false],
+      ['Awaiting Confirmation', 'PROGRESS', false],
+      ['Closed Won', 'SUCCESS', false],
+      ['Closed Lost', 'FAILURE', false],
     ]);
   });
 
@@ -73,7 +93,7 @@ describe('CRM pipeline engine', () => {
   it('rejects active pipelines and stages that violate semantic structure', async () => {
     const { app, user, workspace } = await verifiedUser();
     const leadPipeline = app.store.state.crmPipelines.find((pipeline) => pipeline.workspaceId === workspace.id && pipeline.entityType === 'LEAD' && pipeline.isDefault)!;
-    const defaultStage = stageByName(app, leadPipeline.id, 'New');
+    const defaultStage = stageByName(app, leadPipeline.id, 'New Lead');
     const successStage = stageByName(app, leadPipeline.id, 'Qualified');
 
     expect(() =>
@@ -95,7 +115,7 @@ describe('CRM pipeline engine', () => {
   it('keeps stage identity stable across rename and preserves historical stage references', async () => {
     const { app, user, workspace } = await verifiedUser();
     const leadPipeline = app.store.state.crmPipelines.find((pipeline) => pipeline.workspaceId === workspace.id && pipeline.entityType === 'LEAD' && pipeline.isDefault)!;
-    const originalDefault = stageByName(app, leadPipeline.id, 'New');
+    const originalDefault = stageByName(app, leadPipeline.id, 'New Lead');
     const lead = app.crm.createLead(user, workspace.id, { title: 'Stable stage identity' });
     const initialHistory = app.store.state.crmStageHistory.find((history) => history.recordId === lead.id)!;
 
@@ -164,7 +184,7 @@ describe('CRM pipeline engine', () => {
       ],
     });
     const dealPipeline = app.store.state.crmPipelines.find((pipeline) => pipeline.workspaceId === workspace.id && pipeline.entityType === 'DEAL' && pipeline.isDefault)!;
-    const dealStage = stageByName(app, dealPipeline.id, 'Won');
+    const dealStage = stageByName(app, dealPipeline.id, 'Closed Won');
     const secondarySuccess = stageByName(app, secondary.pipeline.id, 'Accepted');
 
     expect(() =>
@@ -241,8 +261,8 @@ describe('CRM pipeline engine', () => {
     const company = app.crmCore.createCompany(user, workspace.id, { name: 'Lost Reason Co' });
     const deal = app.crm.createDeal(user, workspace.id, { title: 'Lost and reopened', companyId: company.id });
     const dealPipeline = app.store.state.crmPipelines.find((pipeline) => pipeline.workspaceId === workspace.id && pipeline.entityType === 'DEAL' && pipeline.isDefault)!;
-    const newStage = stageByName(app, dealPipeline.id, 'New');
-    const lostStage = stageByName(app, dealPipeline.id, 'Lost');
+    const newStage = stageByName(app, dealPipeline.id, 'New Deal');
+    const lostStage = stageByName(app, dealPipeline.id, 'Closed Lost');
     app.store.state.crmLostReasons.push(
       { id: 'inactive-reason', workspaceId: workspace.id, name: 'Inactive', isActive: false, isSystem: false },
       { id: 'active-reason', workspaceId: workspace.id, name: 'Active', isActive: true, isSystem: false },

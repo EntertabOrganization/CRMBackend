@@ -5,10 +5,10 @@
   "scripts": {
     "start:process-platform": "node --env-file-if-exists=.env --import tsx src/server/process-platform/main.ts",
     "worker:process-platform": "node --env-file-if-exists=.env --import tsx src/server/process-platform/workers.ts",
-    "predev": "npm run db:setup",
+    "predev": "npm run prisma:generate && npm run db:setup",
     "dev": "next dev -p 3001",
     "start": "next start -p 3001",
-    "build": "next build",
+    "build": "node --max-old-space-size=8192 node_modules/next/dist/bin/next build",
     "typecheck": "node --max-old-space-size=8192 node_modules/typescript/bin/tsc --noEmit --project tsconfig.build.json",
     "pretest": "npm run db:start",
     "test": "jest --config jest.config.ts --runInBand",

@@ -2,6 +2,7 @@ import type { AccessService } from '../access-service';
 import type { CrmCoreService } from '../crm-core-service';
 import type { CrmPipelineService } from '../crm-pipeline-service';
 import type { InMemoryStore } from '../store';
+import type { FieldEngine } from '../fields/field-engine';
 import { ChannelConnectorRegistry, DeterministicChannelConnector, UnconfiguredChannelConnector } from './channel-connectors';
 import { CommerceService } from './commerce-service';
 import { ContactCenterService } from './contact-center-service';
@@ -21,7 +22,7 @@ export class CommercialCaptureContactCenterModule {
   readonly channelConnectors:ChannelConnectorRegistry;
   readonly contactCenter:ContactCenterService;
   readonly jobs:CommercialBackgroundJobService;
-  constructor(deps:{store:InMemoryStore;access:AccessService;crmCore:CrmCoreService;crm:CrmPipelineService}){
+  constructor(deps:{store:InMemoryStore;access:AccessService;crmCore:CrmCoreService;crm:CrmPipelineService;fields?:FieldEngine}){
     this.requisites=new RequisiteService(deps.store,deps.access);
     const testProviders=process.env.NODE_ENV==='test';
     const stripeConfigured=process.env.STRIPE_SECRET_KEY&&process.env.STRIPE_WEBHOOK_SECRET&&process.env.STRIPE_ACCOUNT_ID;
@@ -30,7 +31,7 @@ export class CommercialCaptureContactCenterModule {
       .register(testProviders?new DeterministicPaymentAdapter('stripe','test-stripe-secret','stripe-test-merchant'):stripeConfigured?new StripePaymentAdapter(process.env.STRIPE_SECRET_KEY!,process.env.STRIPE_WEBHOOK_SECRET!,process.env.STRIPE_ACCOUNT_ID!):new UnconfiguredPaymentAdapter('stripe'))
       .register(testProviders?new DeterministicPaymentAdapter('xpay','test-xpay-secret','xpay-test-community',true):xpayConfigured?new XPayPaymentAdapter(process.env.XPAY_SECRET_KEY!,process.env.XPAY_WEBHOOK_SECRET!,process.env.XPAY_MERCHANT_ID!,process.env.XPAY_RETURN_URL!,process.env.XPAY_API_BASE_URL):new UnconfiguredPaymentAdapter('xpay'));
     if(testProviders)this.paymentProviders.register(new DeterministicPaymentAdapter('fake','test-fake-secret','fake-merchant'));
-    this.commerce=new CommerceService(deps.store,deps.access,this.requisites,this.paymentProviders);
+    this.commerce=new CommerceService(deps.store,deps.access,this.requisites,this.paymentProviders,deps.fields);
     this.formProtection=new FormProtectionRegistry();
     if(testProviders||process.env.FORM_PROTECTION_SECRET)this.formProtection.register(new HmacFormProtectionAdapter(process.env.FORM_PROTECTION_SECRET??'test-form-protection-secret'));
     this.forms=new FormService(deps.store,deps.access,deps.crmCore,deps.crm,this.commerce,this.formProtection,testProviders?new DeterministicFormFileAdapter():new UnconfiguredFormFileAdapter());

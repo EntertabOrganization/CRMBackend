@@ -9,6 +9,7 @@ import {
 } from "../catalog/money";
 import { AppError, badRequest, conflict } from "../errors";
 import type { InMemoryStore } from "../store";
+import type { FieldEngine } from "../fields/field-engine";
 import type {
   Estimate,
   EstimateRevision,
@@ -58,6 +59,7 @@ export class CommerceService {
     private readonly access: Access,
     private readonly requisites: RequisiteService,
     readonly providers: PaymentProviderRegistry,
+    private readonly fields?: FieldEngine,
   ) {
     this.support = new CommercialSupport(store, access);
   }
@@ -207,6 +209,7 @@ export class CommerceService {
       validUntil?: string | null;
       responsibleUserId?: string | null;
       lines: LineInput[];
+      customFields?: Record<string, unknown>;
     },
   ) {
     this.support.require(actor, "estimate.create");
@@ -287,7 +290,10 @@ export class CommerceService {
       revisions: [revision],
     };
     revision.estimateId = row.id;
+    const prepared = this.fields?.validateWrite({ actor, entityType: "ESTIMATE", entityId: null, isCreate: true, supplied: input.customFields,
+      systemState: { subject: row.subject, currencyCode: row.currencyCode, validUntil: row.validUntil } });
     this.store.state.estimates.push(row);
+    if (prepared) this.fields!.commit(prepared, row.id);
     this.support.audit(actor, "ESTIMATE.CREATED", "Estimate", row.id, null, {
       subject: row.subject,
       total: totals.grandTotal,
@@ -317,10 +323,13 @@ export class CommerceService {
       stageId?: string;
       validUntil?: string | null;
       lines?: LineInput[];
+      customFields?: Record<string, unknown>;
     },
   ) {
     const e = this.estimate(actor.workspaceId, id);
     this.support.requireRecord(actor, "estimate.update", e.responsibleUserId);
+    const prepared = this.fields?.validateWrite({ actor, entityType: "ESTIMATE", entityId: id, isCreate: false, supplied: input.customFields,
+      systemState: { subject: input.subject ?? e.subject, currencyCode: e.currencyCode, validUntil: input.validUntil === undefined ? e.validUntil : input.validUntil } });
     let rev = this.currentRevision(e);
     if (rev.status !== "DRAFT") {
       rev = {
@@ -369,6 +378,7 @@ export class CommerceService {
       Object.assign(rev, this.totals(rev.lines));
     }
     e.version++;
+    if (prepared) this.fields!.commit(prepared, e.id);
     this.support.audit(actor, "ESTIMATE.UPDATED", "Estimate", e.id, null, {
       version: e.version,
       revisionNumber: rev.revisionNumber,

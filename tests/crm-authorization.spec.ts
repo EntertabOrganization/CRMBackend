@@ -1,4 +1,5 @@
 import type { PermissionScope, User } from '@/src/server/domain';
+import { AccessService } from '@/src/server/access-service';
 import { verifiedUser } from './helpers';
 
 type App = Awaited<ReturnType<typeof verifiedUser>>['app'];
@@ -31,6 +32,49 @@ function roleWithPermissions(
 }
 
 describe('CRM responsibility and observers', () => {
+  it('enforces pipeline-specific read, edit and recycle scopes by role', async () => {
+    const { app, user: owner, workspace } = await verifiedUser();
+    const role = roleWithPermissions(app, owner, workspace.id, 'Pipeline operator', [
+      { permissionId: 'crm.lead.read', scope: 'WORKSPACE' },
+      { permissionId: 'crm.lead.update', scope: 'WORKSPACE' },
+      { permissionId: 'crm.lead.delete', scope: 'WORKSPACE' },
+    ]);
+    const member = await inviteMember(app, owner, workspace.id, role.id, 'pipeline-operator@example.com');
+    const own = app.crm.createLead(owner, workspace.id, { title: 'Own lead', responsibleUserId: member.id });
+    const other = app.crm.createLead(owner, workspace.id, { title: 'Other lead' });
+    expect(() => app.crm.setPipelineAccess(member, workspace.id, own.pipelineId, role.id, { read: 'OWN' })).toThrow();
+    app.crm.setPipelineAccess(owner, workspace.id, own.pipelineId, role.id, { read: 'OWN', update: 'NONE', delete: 'OWN' });
+    expect(app.crmCore.canReadRecord(member, workspace.id, 'LEAD', own.id)).toBe(true);
+    expect(app.crmCore.canReadRecord(member, workspace.id, 'LEAD', other.id)).toBe(false);
+    const access = new AccessService(app.store);
+    const actor = access.actor(member, workspace.id);
+    expect(access.canAccessCrmRecord(actor, 'LEAD', other.id, 'read')).toBe(false);
+    expect(access.canAccessCrmRecord(actor, 'LEAD', own.id, 'update')).toBe(false);
+    expect(() => app.crmCore.updateRecord(member, workspace.id, 'LEAD', own.id, { expectedVersion: own.version, title: 'Edited' })).toThrow();
+    app.crmCore.softDeleteLead(owner, workspace.id, own.id);
+    app.crmCore.softDeleteLead(owner, workspace.id, other.id);
+    expect(app.crmCore.recycleBin(member, workspace.id, 'LEAD').map(({ id }) => id)).toEqual([own.id]);
+    expect(() => app.crmCore.changeRecycledRecords(member, workspace.id, 'LEAD', 'purge', [own.id, other.id])).toThrow();
+    expect(app.crmCore.recycleBin(owner, workspace.id, 'LEAD')).toHaveLength(2);
+    expect(app.crmCore.changeRecycledRecords(member, workspace.id, 'LEAD', 'purge', [own.id])).toEqual({ count: 1 });
+    expect(app.store.state.crmLeads.some(({ id }) => id === own.id)).toBe(false);
+  });
+
+  it('restores and permanently purges soft-deleted deals through the recycle bin', async () => {
+    const { app, user, workspace } = await verifiedUser();
+    const company = app.crmCore.createCompany(user, workspace.id, { name: 'Recycle customer' });
+    const deal = app.crm.createDeal(user, workspace.id, { title: 'Recoverable deal', companyId: company.id });
+    expect(() => app.crmCore.changeRecycledRecords(user, workspace.id, 'DEAL', 'purge', [deal.id])).toThrow();
+    app.crmCore.softDeleteDeal(user, workspace.id, deal.id);
+    expect(app.crmCore.recycleBin(user, workspace.id, 'DEAL').map(({ id }) => id)).toEqual([deal.id]);
+    app.crmCore.changeRecycledRecords(user, workspace.id, 'DEAL', 'restore', [deal.id]);
+    expect(app.crmCore.getRecord(user, workspace.id, 'DEAL', deal.id)).toMatchObject({ title: deal.title, isDeleted: false });
+    app.crmCore.softDeleteDeal(user, workspace.id, deal.id);
+    app.crmCore.changeRecycledRecords(user, workspace.id, 'DEAL', 'purge', [deal.id, deal.id]);
+    expect(app.crmCore.recycleBin(user, workspace.id, 'DEAL')).toEqual([]);
+    expect(app.store.state.crmDeals.some(({ id }) => id === deal.id)).toBe(false);
+  });
+
   it('requires Deal delete permission and its ownership scope before mutation or audit', async () => {
     const { app, user: owner, workspace } = await verifiedUser();
     const readerRole = roleWithPermissions(app, owner, workspace.id, 'Read only', [{ permissionId: 'crm.deal.read', scope: 'WORKSPACE' }]);

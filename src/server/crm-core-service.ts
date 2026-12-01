@@ -17,6 +17,8 @@ import type {
 } from './domain';
 import { badRequest, conflict, forbidden, notFound } from './errors';
 import { CrmPipelineService } from './crm-pipeline-service';
+import { assertPipelineAccess, type PipelineAction } from './crm-pipeline-access';
+import { scopeCoversUser } from './workspace-scope';
 import { applyCursorQuery, parseCursorQuery } from './query';
 import { requireText } from './validation';
 import type { InMemoryStore } from './store';
@@ -557,6 +559,7 @@ export class CrmCoreService {
     const snapshot = this.store.cloneState();
     try {
       const lead = this.activeLead(workspaceId, leadId);
+      this.assertRecordPermission(actor.id, workspaceId, 'crm.lead.convert', lead);
       if (lead.version !== input.expectedVersion) throw conflict('CRM_VERSION_CONFLICT', 'CRM record version is stale.');
       if (lead.conversionStatus === 'CONVERTED') throw conflict('CRM_ALREADY_CONVERTED', 'Lead has already been converted.');
 
@@ -752,6 +755,7 @@ export class CrmCoreService {
   restoreDeletedLead(actor: User, workspaceId: string, leadId: string) {
     const lead = this.store.state.crmLeads.find((item) => item.id === leadId && item.workspaceId === workspaceId && item.isDeleted);
     if (!lead) throw notFound('CRM_LEAD');
+    this.assertRecordPermission(actor.id, workspaceId, 'crm.lead.delete', lead);
     return this.restoreDeletedRecord(actor, workspaceId, lead, 'CrmLead', 'CRM.LEAD.RESTORED');
   }
 
@@ -764,6 +768,55 @@ export class CrmCoreService {
     const deal = this.activeDeal(workspaceId, dealId);
     this.assertRecordPermission(actor.id, workspaceId, 'crm.deal.delete', deal);
     return this.softDeleteRecord(actor, workspaceId, deal, 'CrmDeal', 'CRM.DEAL.SOFT_DELETED');
+  }
+
+  recycleBin(actor: User, workspaceId: string, entityType: 'LEAD' | 'DEAL', pipelineId?: string) {
+    const permission = `crm.${entityType.toLowerCase()}.delete`;
+    this.permissionScope(actor.id, workspaceId, permission);
+    const records = entityType === 'LEAD' ? this.store.state.crmLeads : this.store.state.crmDeals;
+    return records.filter((record) => {
+      if (record.workspaceId !== workspaceId || !record.isDeleted || (pipelineId && record.pipelineId !== pipelineId)) return false;
+      try {
+        this.assertRecordPermission(actor.id, workspaceId, permission, record);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+  }
+
+  changeRecycledRecords(actor: User, workspaceId: string, entityType: 'LEAD' | 'DEAL', action: 'restore' | 'purge', ids: string[]) {
+    return this.store.atomicSync(() => {
+      const records = entityType === 'LEAD' ? this.store.state.crmLeads : this.store.state.crmDeals;
+      const targets = [...new Set(ids)].map((id) => {
+        const record = records.find((item) => item.id === id && item.workspaceId === workspaceId && item.isDeleted);
+        if (!record) throw notFound(`CRM_${entityType}`);
+        this.assertRecordPermission(actor.id, workspaceId, `crm.${entityType.toLowerCase()}.delete`, record);
+        return record;
+      });
+      if (action === 'restore') {
+        for (const record of targets) {
+          this.restoreDeletedRecord(actor, workspaceId, record, this.entityClass(entityType), `CRM.${entityType}.RESTORED`);
+        }
+        return { count: targets.length };
+      }
+      const remove = new Set(targets.map((record) => record.id));
+      const state = this.store.state;
+      if (entityType === 'LEAD') {
+        state.crmLeadCommunications = state.crmLeadCommunications.filter((item) => !remove.has(item.leadId));
+        state.crmLeadContacts = state.crmLeadContacts.filter((item) => !remove.has(item.leadId));
+        state.crmLeads = state.crmLeads.filter((item) => !remove.has(item.id));
+      } else {
+        state.crmDealContacts = state.crmDealContacts.filter((item) => !remove.has(item.dealId));
+        state.crmDeals = state.crmDeals.filter((item) => !remove.has(item.id));
+      }
+      state.crmRecordObservers = state.crmRecordObservers.filter((item) => item.entityType !== entityType || !remove.has(item.recordId));
+      state.crmCustomFieldValues = state.crmCustomFieldValues.filter((item) => item.entityType !== entityType || !remove.has(item.entityId));
+      for (const record of targets) {
+        this.audit(actor.id, workspaceId, `CRM.${entityType}.HARD_DELETED`, this.entityClass(entityType), record.id, null, null);
+      }
+      return { count: targets.length };
+    });
   }
 
   assignRecord(
@@ -1269,6 +1322,7 @@ export class CrmCoreService {
   }
 
   private assertReadPermission(userId: string, workspaceId: string, entityType: CrmRecordEntityType, record: ResponsibleRecord) {
+    if ('pipelineId' in record) assertPipelineAccess(this.store, userId, workspaceId, record.pipelineId, record.responsibleUserId, 'read');
     const scope = this.permissionScope(userId, workspaceId, this.permissionKey(entityType, 'read'));
     if (this.scopeAllows(scope, userId, record)) return;
     if (
@@ -1286,6 +1340,9 @@ export class CrmCoreService {
   }
 
   private assertRecordPermission(userId: string, workspaceId: string, permissionKey: string, record: ResponsibleRecord) {
+    if ('pipelineId' in record) {
+      assertPipelineAccess(this.store, userId, workspaceId, record.pipelineId, record.responsibleUserId, permissionKey.split('.')[2] as PipelineAction);
+    }
     const scope = this.permissionScope(userId, workspaceId, permissionKey);
     if (!this.scopeAllows(scope, userId, record)) throw forbidden();
   }
@@ -1302,9 +1359,7 @@ export class CrmCoreService {
   }
 
   private scopeAllows(scope: PermissionScope, userId: string, record: ResponsibleRecord) {
-    if (scope === 'WORKSPACE') return true;
-    if (scope === 'OWN') return record.responsibleUserId === userId;
-    return false;
+    return scopeCoversUser(this.store, scope, userId, record.responsibleUserId, record.workspaceId);
   }
 
   private permissionKey(entityType: CrmRecordEntityType, action: 'read' | 'update' | 'assign') {

@@ -219,6 +219,7 @@ export type CrmPipeline = {
   isDefault: boolean;
   isActive: boolean;
   transitionRulesEnabled: boolean;
+  roleAccess?: unknown;
   createdAt: Date;
   updatedAt: Date;
   version: number;
@@ -229,6 +230,8 @@ export type CrmStage = {
   workspaceId: string;
   pipelineId: string;
   name: string;
+  description?: string | null;
+  color?: string | null;
   position: number;
   semanticType: CrmStageSemanticType;
   isDefault: boolean;

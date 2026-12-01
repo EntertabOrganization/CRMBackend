@@ -36,8 +36,8 @@ describe('CRM legacy pipeline backfill', () => {
     const result = app.crm.backfillLegacyWorkspace(user, workspace.id);
     const leadPipeline = app.store.state.crmPipelines.find((pipeline) => pipeline.id === result.leadPipelineId)!;
     const dealPipeline = app.store.state.crmPipelines.find((pipeline) => pipeline.id === result.dealPipelineId)!;
-    const leadNew = app.store.state.crmStages.find((stage) => stage.pipelineId === leadPipeline.id && stage.name === 'New')!;
-    const dealNew = app.store.state.crmStages.find((stage) => stage.pipelineId === dealPipeline.id && stage.name === 'New')!;
+    const leadNew = app.store.state.crmStages.find((stage) => stage.pipelineId === leadPipeline.id && stage.name === 'New Lead')!;
+    const dealNew = app.store.state.crmStages.find((stage) => stage.pipelineId === dealPipeline.id && stage.name === 'New Deal')!;
 
     expect(result.migratedRecords).toBe(2);
     expect(lead.pipelineId).toBe(leadPipeline.id);

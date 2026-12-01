@@ -69,7 +69,7 @@ function createAppContext(contentAuthority?: FileContentAuthority) {
   const crm = new CrmPipelineService(store, undefined, fields);
   const automation = new AutomationModule({ store, access, realtime, fields, registry, crm, crmCore, activities });
   automation.setNotificationPort(notifications);
-  const commercialPack = new CommercialCaptureContactCenterModule({ store, access, crmCore, crm });
+  const commercialPack = new CommercialCaptureContactCenterModule({ store, access, crmCore, crm, fields });
   const intelligence = new DataIntegrationIntelligenceAnalyticsModule({ store, access, crmCore });
   const collab = new CollaborationModule({ store, access, realtime, files: () => ports.files, notifications: () => ports.notifications,
     authorizeFileContent: contentAuthority ?? (async (actor, key, purpose) => {

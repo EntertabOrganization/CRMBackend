@@ -1,4 +1,5 @@
 import { createHmac } from 'crypto';
+import { canAccessPipeline } from '../crm-pipeline-access';
 import type { AccessService, ActorContext } from '../access-service';
 import type { CrmCoreService } from '../crm-core-service';
 import { AppError, badRequest, conflict, notFound } from '../errors';
@@ -63,7 +64,15 @@ export class IntegrationService {
   private createImportedRecord(actor:ActorContext,type:string,row:Record<string,unknown>){const communications=[row.email?{type:'EMAIL' as const,value:String(row.email)}:null,row.phone?{type:'PHONE' as const,value:String(row.phone)}:null].filter(Boolean) as Array<{type:'EMAIL'|'PHONE';value:string}>;if(type==='CONTACT')return this.crm.createContact(actor.user,actor.workspaceId,{firstName:String(row.firstName),lastName:String(row.lastName),responsibleUserId:String(row.responsibleUserId??actor.user.id),city:row.city?String(row.city):undefined,countryCode:row.countryCode?String(row.countryCode):undefined,communications,forceCreate:true});if(type==='COMPANY')return this.crm.createCompany(actor.user,actor.workspaceId,{name:String(row.name),responsibleUserId:String(row.responsibleUserId??actor.user.id),city:row.city?String(row.city):undefined,countryCode:row.countryCode?String(row.countryCode):undefined,communications,forceCreate:true});throw badRequest('IMPORT_ENTITY_UNSUPPORTED',`Import creation for ${type} is not available.`);}
   private recordImportOutcome(job:ImportJob,index:number,operation:any,targetEntityId:string|null,warnings:string[],errors:string[],before:Record<string,unknown>|null=null,afterVersion:number|null=null){const row={id:this.store.id(),workspaceId:job.workspaceId,jobId:job.id,rowNumber:index+1,fingerprint:stableHash(job.rows[index]),operation,targetEntityId,matchReason:targetEntityId?'STABLE_KEY':null,warnings,errors,before,afterVersion,processedAt:new Date()};this.store.state.importRows.push(row);return row;}
   private hasProtectedActivity(type:string,id:string){return this.store.state.crmDeals.some(x=>type==='COMPANY'&&x.companyId===id&&!x.isDeleted)||this.store.state.crmDealContacts.some(x=>type==='CONTACT'&&x.contactId===id)||this.store.state.crmActivities.some(x=>this.store.state.crmActivityBindings.some(b=>b.activityId===x.id&&b.entityType===type&&b.entityId===id));}
-  private exportRows(actor:ActorContext,type:string){const entity=type.toUpperCase();const rows=entity==='CONTACT'?this.store.state.crmContacts:entity==='COMPANY'?this.store.state.crmCompanies:entity==='LEAD'?this.store.state.crmLeads:entity==='DEAL'?this.store.state.crmDeals:[];return rows.filter(x=>x.workspaceId===actor.workspaceId&&!x.isDeleted&&this.access.canAccessCrmRecord(actor,entity,x.id,'read'));}
+  private exportRows(actor:ActorContext,type:string){
+    const entity=type.toUpperCase();
+    const rows=entity==='CONTACT'?this.store.state.crmContacts:entity==='COMPANY'?this.store.state.crmCompanies:entity==='LEAD'?this.store.state.crmLeads:entity==='DEAL'?this.store.state.crmDeals:[];
+    const scope=this.access.requireScope(actor,'export.create');
+    return rows.filter(row=>row.workspaceId===actor.workspaceId&&!row.isDeleted&&
+      this.access.scopeCoversUser(scope,actor.user.id,row.responsibleUserId,actor.workspaceId)&&
+      this.access.canAccessCrmRecord(actor,entity,row.id,'read')&&
+      (!('pipelineId' in row)||canAccessPipeline(this.store,actor.user.id,actor.workspaceId,row.pipelineId,row.responsibleUserId,'export')));
+  }
   private safeCredential(row:ApiCredential){const {secretHash,...safe}=row;return safe;}
   private sanitizeSettings(settings:Record<string,unknown>){return Object.fromEntries(Object.entries(settings).map(([key,value])=>[/secret|token|password|key/i.test(key)?key:key,/secret|token|password|key/i.test(key)?'[REDACTED]':value]));}
   private connectionFor(workspaceId:string,id:string){const row=this.store.state.integrationConnections.find(x=>x.id===id&&x.workspaceId===workspaceId);if(!row)throw notFound('Integration connection');return row;}
