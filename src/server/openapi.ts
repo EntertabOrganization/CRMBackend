@@ -228,7 +228,13 @@ const baseDocument = {
     },
     '/crm/contacts/{id}': resourceDelete('CRM Contacts', 'Soft delete a CRM contact.'),
     '/crm/deals/{id}': resourceDelete('CRM Deals', 'Soft delete a CRM deal.'),
-    '/auth/accept-invitation': securedPost('Auth', 'Accept a workspace invitation with the emailed token.'),
+    '/auth/accept-invitation': {
+      post: {
+        ...securedPost('Auth', 'Inspect or accept a workspace invitation.').post,
+        security: [{ bearerAuth: [] }, {}],
+        description: 'Send mode=inspect with the emailed token to check whether account setup is needed. Send mode=complete with the token and password, plus firstName and lastName for a new account. Signed-in recipients can accept by sending the token with bearer authentication and omitting mode.',
+      },
+    },
     '/crm/sources': collection('CRM Sources'),
     '/crm/sources/{id}/deactivate': securedAction('CRM Sources', 'Deactivate a CRM source while keeping historical references.'),
     '/crm/leads': collection('CRM Leads'),

@@ -17,6 +17,7 @@ import {
 import type { InMemoryStore } from './store';
 import { optionalBirthDate, optionalPhone, requireEmail, requireText } from './validation';
 import { WorkspaceService } from './workspace-service';
+import { UserService } from './user-service';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 
@@ -181,7 +182,12 @@ export class AuthService {
 
   async signin(emailInput: string, password: string, client?: SessionClientInfo): Promise<AuthResult> {
     await this.ready();
-    const email = normalizeEmail(emailInput);
+    const user = await this.authenticatePassword(normalizeEmail(emailInput), password);
+    this.assertHasActiveWorkspace(user);
+    return this.issueSession(user, undefined, 'AUTH.SIGN_IN_SUCCEEDED', client);
+  }
+
+  private async authenticatePassword(email: string, password: string) {
     const user = this.store.state.users.find((item) => item.email === email);
     const identity = user
       ? this.store.state.authIdentities.find((item) => item.userId === user.id && item.provider === 'LOCAL' && !item.isDeleted)
@@ -191,8 +197,46 @@ export class AuthService {
       throw unauthorized('Invalid email or password.');
     }
     this.assertCanAuthenticate(user);
-    this.assertHasActiveWorkspace(user);
-    return this.issueSession(user, undefined, 'AUTH.SIGN_IN_SUCCEEDED', client);
+    return user;
+  }
+
+  async inspectInvitation(token: string) {
+    await this.ready();
+    const invitation = await new UserService(this.store, this.mailer).findInvitation(token);
+    return {
+      email: invitation.email,
+      hasAccount: this.store.state.users.some((user) => user.email === invitation.email),
+    };
+  }
+
+  async completeInvitation(token: string, input: { password: string; firstName?: string; lastName?: string }, client?: SessionClientInfo): Promise<AuthResult> {
+    await this.ready();
+    const users = new UserService(this.store, this.mailer);
+    const invitation = await users.findInvitation(token);
+    const email = invitation.email;
+    if (input.firstName === undefined && input.lastName === undefined) {
+      const user = await this.authenticatePassword(email, input.password);
+      const membership = users.joinFromInvitation(user, invitation);
+      return this.issueSession(user, membership.workspaceId, 'AUTH.SIGN_IN_SUCCEEDED', client);
+    }
+
+    const firstName = requireText(input.firstName, 'firstName');
+    const lastName = requireText(input.lastName, 'lastName');
+    assertPasswordPolicy(input.password);
+    const passwordHash = await hashSecret(input.password);
+    if (this.store.state.users.some((user) => user.email === email)) {
+      throw conflict('EMAIL_ALREADY_EXISTS', 'Sign in with your existing account to accept this invitation.');
+    }
+    const user: User = {
+      id: this.store.id(), firstName, lastName, email, settings: {}, meta: null,
+      status: 'ACTIVE', emailVerifiedAt: new Date(), isDeleted: false,
+    };
+    const membership = users.joinFromInvitation(user, invitation);
+    this.store.state.users.push(user);
+    this.store.state.authIdentities.push({
+      id: this.store.id(), userId: user.id, provider: 'LOCAL', providerUserId: null, passwordHash, isDeleted: false,
+    });
+    return this.issueSession(user, membership.workspaceId, 'AUTH.INVITED_ACCOUNT_CREATED', client);
   }
 
   async refresh(refreshToken: string, client?: SessionClientInfo): Promise<AuthResult> {

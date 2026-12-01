@@ -268,6 +268,45 @@ export class HrWorktimeService {
     await evidence(tx, actor, 'HR_ATTENDANCE_CORRECTION', row.id, 'ATTENDANCE_CORRECTION_APPLIED', { sessionId: session.id });
     return updated;
   }
+  async shiftStatus(actor: Principal) {
+    return inTx(this.db, actor, async (tx, actor) => {
+      const employee = await myEmployee(tx, actor, false);
+      if (!employee) {
+        return { hasEmployee: false, checkedIn: false, startedAt: null, workedSecondsToday: 0, shift: null };
+      }
+      const open = await tx.hrWorkSession.findFirst({
+        where: { workspaceId: actor.workspaceId, employeeId: employee.id, status: 'OPEN' },
+        orderBy: { startedAt: 'desc' },
+      });
+      const today = localDateOf(new Date(), 'UTC');
+      const dayStart = asDate(today);
+      const dayEnd = new Date(dayStart.getTime() + 86400000);
+      const todaySessions = await tx.hrWorkSession.findMany({
+        where: { workspaceId: actor.workspaceId, employeeId: employee.id, status: 'CLOSED', startedAt: { gte: dayStart, lt: dayEnd } },
+      });
+      const workedSecondsToday = todaySessions.reduce((sum, s) => {
+        if (!s.endedAt) return sum;
+        return sum + Math.max(0, Math.floor((s.endedAt.getTime() - s.startedAt.getTime()) / 1000));
+      }, 0);
+      const expected = await HrScheduleService.expected(tx, employee, today, today).catch(() => []);
+      const currentPeriod = expected[0] ?? null;
+      return {
+        hasEmployee: true,
+        checkedIn: Boolean(open),
+        startedAt: open?.startedAt?.toISOString() ?? null,
+        workedSecondsToday,
+        shift: currentPeriod
+          ? {
+              startAt: currentPeriod.startAt.toISOString(),
+              endAt: currentPeriod.endAt.toISOString(),
+              minutes: currentPeriod.minutes,
+              source: currentPeriod.source,
+            }
+          : null,
+      };
+    });
+  }
+
   async corrections(actor: Principal, raw: unknown) {
     const q = parse(z.object({ status: z.string().optional() }).passthrough(), raw);
     return inTx(this.db, actor, async (tx, actor) => {

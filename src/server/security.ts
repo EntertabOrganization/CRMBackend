@@ -68,6 +68,11 @@ function sign(value: string) {
     .digest('base64url');
 }
 
+export function signWorkspaceInvitationShare(id: string, tokenHash: string) {
+  if (process.env.NODE_ENV === 'production' && !process.env.JWT_ACCESS_SECRET) return null;
+  return sign(`workspace-invitation-share:${id}:${tokenHash}`);
+}
+
 function safeEqual(left: string, right: string) {
   const leftBuffer = Buffer.from(left);
   const rightBuffer = Buffer.from(right);

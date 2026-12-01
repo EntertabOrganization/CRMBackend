@@ -339,6 +339,67 @@ describe('Users', () => {
   });
 });
 
+describe('Workspace user administration', () => {
+  it('emails a seven-day invitation, sets up an account, and edits and removes its membership', async () => {
+    const roles = await api('GET', '/api/v1/roles', authed());
+    expectOk(roles);
+    const [initial, replacement] = roles.data.filter((role: { isOwnerRole: boolean }) => !role.isOwnerRole);
+    const email = `apitest-workspace-user-${RUN}@example.com`;
+    const add = () => api('POST', '/api/v1/workspace-users', authed({ body: { email, roleId: initial.id } }));
+    const first = await add();
+    expectOk(first);
+    const invite = await add();
+    expectOk(invite);
+    expect(await mailedToken(email)).toBe(invite.data.invitationToken);
+    expect(invite.data.invitation).not.toHaveProperty('tokenHash');
+    expect(new Date(invite.data.invitation.expiresAt).getTime() - Date.now()).toBeGreaterThan(6.99 * 86_400_000);
+
+    const token = invite.data.invitationToken;
+    const inspect = (token: string) => api('POST', '/api/v1/auth/accept-invitation', { body: { mode: 'inspect', token } });
+    expectError(await inspect(first.data.invitationToken), 400, 'INVITATION_INVALID');
+    const invitationTarget = authed({ params: { id: invite.data.invitation.id }, query: { kind: 'INVITATION' } });
+    const copied = await api('GET', '/api/v1/workspace-users/[id]', invitationTarget);
+    expectOk(copied);
+    expect(copied.data).not.toHaveProperty('tokenHash');
+    const copiedToken = copied.data.invitationToken;
+    const details = await inspect(copiedToken);
+    expectOk(details);
+    expect(details.data).toEqual({ email, hasAccount: false });
+    expectOk(await inspect(token));
+
+    expectOk(await api('PATCH', '/api/v1/workspace-users/[id]', { ...invitationTarget, body: { roleId: replacement.id } }));
+    const completed = await api('POST', '/api/v1/auth/accept-invitation', { body: { mode: 'complete', token: copiedToken, firstName: 'New', lastName: 'Member', password: PASSWORD } });
+    expectOk(completed);
+    expect(completed.data.workspace.id).toBe(ws.owner.workspaceId);
+    expect(completed.data.role.id).toBe(replacement.id);
+    expect(completed.data.user).toMatchObject({ email, firstName: 'New', lastName: 'Member', status: 'ACTIVE' });
+    expectError(await inspect(token), 400, 'INVITATION_INVALID');
+    expectError(await inspect(copiedToken), 400, 'INVITATION_INVALID');
+    expectError(await api('GET', '/api/v1/workspace-users/[id]', invitationTarget), 404);
+    expectError(await api('GET', '/api/v1/workspace-users/[id]', { ...invitationTarget, token: completed.data.accessToken }), 403);
+
+    const list = await api('GET', '/api/v1/workspace-users', authed());
+    expectOk(list);
+    expect(list.data).toContainEqual(expect.objectContaining({ id: completed.data.user.id, kind: 'MEMBER', roleId: replacement.id }));
+    const memberTarget = authed({ params: { id: completed.data.user.id }, query: { kind: 'MEMBER' } });
+    expectError(await api('DELETE', '/api/v1/workspace-users/[id]', { ...memberTarget, token: completed.data.accessToken }), 403);
+    expectOk(await api('PATCH', '/api/v1/workspace-users/[id]', { ...memberTarget, body: { roleId: initial.id } }));
+    expectOk(await api('DELETE', '/api/v1/workspace-users/[id]', memberTarget));
+    expectError(await api('GET', '/api/v1/workspace-users', { token: completed.data.accessToken, workspaceId: ws.owner.workspaceId }), 403);
+
+    const reissued = await add();
+    expectOk(reissued);
+    const rejoined = await api('POST', '/api/v1/auth/accept-invitation', { body: { mode: 'complete', token: reissued.data.invitationToken, password: PASSWORD } });
+    expectOk(rejoined);
+    expect(rejoined.data.user.id).toBe(completed.data.user.id);
+
+    const pending = await api('POST', '/api/v1/workspace-users', authed({ body: { email: `apitest-revoked-${RUN}@example.com`, roleId: initial.id } }));
+    expectOk(pending);
+    expectOk(await api('DELETE', '/api/v1/workspace-users/[id]', authed({ params: { id: pending.data.invitation.id }, query: { kind: 'INVITATION' } })));
+    expectError(await inspect(pending.data.invitationToken), 400, 'INVITATION_INVALID');
+  });
+});
+
 describe('Workspaces', () => {
   it('GET /workspaces lists the workspaces the caller belongs to', async () => {
     const res = await api('GET', '/api/v1/workspaces', { token: ws.owner.token });

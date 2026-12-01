@@ -1,8 +1,9 @@
-import type { User } from './domain';
+import type { User, WorkspaceInvitation } from './domain';
+import { timingSafeEqual } from 'node:crypto';
 import { AuditService } from './audit-service';
-import { badRequest, conflict, forbidden, notFound } from './errors';
+import { AppError, badRequest, conflict, forbidden, notFound } from './errors';
 import type { MailService } from './providers';
-import { addDays, hashSecret, newSecretToken, normalizeEmail, verifyHash } from './security';
+import { addDays, hashSecret, newSecretToken, normalizeEmail, signWorkspaceInvitationShare, verifyHash } from './security';
 import { safeUser } from './sanitize';
 import { requireEmail, requireObject, requireText } from './validation';
 import type { InMemoryStore } from './store';
@@ -44,22 +45,36 @@ export class UserService {
   }
 
   async invite(requester: User, input: { workspaceId: string; email: string; roleId: string; firstName?: string; lastName?: string }) {
+    const result = await this.createInvitation(requester, input);
+    await this.mailer.sendInvitationEmail(result.invitation.email, result.invitationToken);
+    return result;
+  }
+
+  async createInvitation(requester: User, input: { workspaceId: string; email: string; roleId: string }) {
     const { role } = new WorkspaceService(this.store).assertMembership(requester.id, input.workspaceId);
     if (!role.isOwnerRole) throw forbidden();
-    const targetRole = this.store.state.roles.find((item) => item.id === input.roleId && item.workspaceId === input.workspaceId && !item.isDeleted);
-    if (!targetRole) throw badRequest('ROLE_REQUIRED', 'A valid role is required before inviting a user.');
-    if (targetRole.isOwnerRole) throw forbidden('Owner/Admin role cannot be manually assigned.');
-
+    this.assignableRole(input.workspaceId, input.roleId);
     const email = normalizeEmail(requireEmail(input.email));
-    const token = newSecretToken();
+    const id = this.store.id();
+    const token = `${id}.${newSecretToken()}`;
+    const tokenHash = await hashSecret(token);
+    const now = new Date();
+    const user = this.store.state.users.find((item) => item.email === email);
+    if (user && this.store.state.workspaceMemberships.some((item) =>
+      item.workspaceId === input.workspaceId && item.userId === user.id && !item.isDeleted)) {
+      throw conflict('MEMBERSHIP_EXISTS', 'User is already a workspace member.');
+    }
+    const prior = this.store.state.workspaceInvitations.filter((item) =>
+      item.workspaceId === input.workspaceId && item.email === email && item.status === 'PENDING' && !item.isDeleted);
+    for (const item of prior) item.status = this.isLiveInvitation(item, now) ? 'REVOKED' : 'EXPIRED';
     const invitation = {
-      id: this.store.id(),
+      id,
       workspaceId: input.workspaceId,
       email,
       roleId: input.roleId,
-      tokenHash: await hashSecret(token),
+      tokenHash,
       status: 'PENDING' as const,
-      expiresAt: addDays(new Date(), 7),
+      expiresAt: addDays(now, 7),
       acceptedAt: null,
       invitedById: requester.id,
       isDeleted: false,
@@ -68,40 +83,74 @@ export class UserService {
     new AuditService(this.store).write({
       workspaceId: input.workspaceId,
       actorUserId: requester.id,
-      action: 'USER.INVITED',
+      action: prior.length ? 'USER.INVITATION_RESENT' : 'USER.INVITED',
       entityType: 'WorkspaceInvitation',
       entityId: invitation.id,
       metadata: { email, roleId: input.roleId },
     });
-    await this.mailer.sendInvitationEmail(email, token);
     const { tokenHash: _tokenHash, ...safeInvitation } = invitation;
     return { invitation: safeInvitation, invitationToken: token };
   }
 
-  async acceptInvitation(user: User, token: string) {
-    const candidates = this.store.state.workspaceInvitations.filter(
-      (item) => item.email === normalizeEmail(user.email) && item.status === 'PENDING' && !item.isDeleted && item.expiresAt > new Date(),
-    );
-    let invitation: (typeof candidates)[number] | undefined;
-    for (const candidate of candidates) {
-      if (await verifyHash(candidate.tokenHash, token)) { invitation = candidate; break; }
-    }
+  private isLiveInvitation(invitation: WorkspaceInvitation, now: Date) {
+    return invitation.status === 'PENDING' && !invitation.isDeleted && invitation.expiresAt > now;
+  }
+
+  copyInvitation(requester: User, workspaceId: string, id: string) {
+    const { role } = new WorkspaceService(this.store).assertMembership(requester.id, workspaceId);
+    if (!role.isOwnerRole) throw forbidden();
+    const invitation = this.store.state.workspaceInvitations.find((item) => item.id === id && item.workspaceId === workspaceId);
+    if (!invitation || !this.isLiveInvitation(invitation, new Date())) throw notFound('Active workspace invitation');
+    const signature = signWorkspaceInvitationShare(invitation.id, invitation.tokenHash);
+    if (!signature) throw new AppError('INVITATION_LINK_UNAVAILABLE', 'The invitation link is temporarily unavailable.', 503);
+    return { invitationToken: `${invitation.id}.share.${signature}` };
+  }
+
+  async findInvitation(token: string, recipientEmail?: string) {
+    const share = /^([0-9a-f-]{36})\.share\.([A-Za-z0-9_-]{43})$/.exec(token);
+    const selector = share?.[1] ?? /^([0-9a-f-]{36})\.[A-Za-z0-9_-]{43}$/.exec(token)?.[1];
+    const legacy = Boolean(recipientEmail) && /^[A-Za-z0-9_-]{43}$/.test(token);
     const now = new Date();
-    if (!invitation || invitation.status !== 'PENDING' || invitation.isDeleted || invitation.expiresAt <= now) throw badRequest('INVITATION_INVALID', 'Invitation is invalid.');
-    if (this.store.state.workspaceMemberships.some((item) => item.workspaceId === invitation.workspaceId && item.userId === user.id && !item.isDeleted)) {
+    const candidates = this.store.state.workspaceInvitations.filter((item) =>
+      (selector ? item.id === selector : legacy) && (!recipientEmail || item.email === recipientEmail) && this.isLiveInvitation(item, now));
+    for (const candidate of candidates) {
+      if (share) {
+        const expected = signWorkspaceInvitationShare(candidate.id, candidate.tokenHash);
+        if (expected && timingSafeEqual(Buffer.from(expected), Buffer.from(share[2]))) return candidate;
+      } else if (await verifyHash(candidate.tokenHash, token)) return candidate;
+    }
+    throw badRequest('INVITATION_INVALID', 'Invitation is invalid or has expired.');
+  }
+
+  async acceptInvitation(user: User, token: string) {
+    const invitation = await this.findInvitation(token, normalizeEmail(user.email));
+    return this.joinFromInvitation(user, invitation);
+  }
+
+  joinFromInvitation(user: User, invitation: WorkspaceInvitation) {
+    const now = new Date();
+    if (!this.isLiveInvitation(invitation, now) || invitation.email !== normalizeEmail(user.email) ||
+      !this.store.state.workspaces.some((item) => item.id === invitation.workspaceId && !item.isDeleted) ||
+      !this.store.state.roles.some((item) => item.id === invitation.roleId && item.workspaceId === invitation.workspaceId && !item.isDeleted && !item.isOwnerRole)) {
+      throw badRequest('INVITATION_INVALID', 'Invitation is invalid or has expired.');
+    }
+    if (user.isDeleted || user.status !== 'ACTIVE' || !user.emailVerifiedAt) throw forbidden('Use an active, verified account to accept this invitation.');
+    const existing = this.store.state.workspaceMemberships.find((item) => item.workspaceId === invitation.workspaceId && item.userId === user.id);
+    if (existing && !existing.isDeleted) {
       throw conflict('MEMBERSHIP_EXISTS', 'User is already a workspace member.');
     }
     invitation.status = 'ACCEPTED';
     invitation.acceptedAt = now;
     const membership = {
-      id: this.store.id(),
+      id: existing?.id ?? this.store.id(),
       workspaceId: invitation.workspaceId,
       userId: user.id,
       roleId: invitation.roleId,
       status: 'ACTIVE' as const,
       isDeleted: false,
     };
-    this.store.state.workspaceMemberships.push(membership);
+    if (existing) Object.assign(existing, membership);
+    else this.store.state.workspaceMemberships.push(membership);
     new AuditService(this.store).write({
       workspaceId: invitation.workspaceId,
       actorUserId: user.id,
@@ -110,6 +159,45 @@ export class UserService {
       entityId: membership.id,
     });
     return membership;
+  }
+
+  private assignableRole(workspaceId: string, roleId: string) {
+    const role = this.store.state.roles.find((item) => item.id === roleId && item.workspaceId === workspaceId && !item.isDeleted);
+    if (!role) throw badRequest('ROLE_REQUIRED', 'Choose a valid workspace role.');
+    if (role.isOwnerRole) throw forbidden('Owner/Admin role cannot be manually assigned.');
+    return role;
+  }
+
+  manageWorkspaceUser(requester: User, workspaceId: string, kind: 'MEMBER' | 'INVITATION', id: string, roleId?: string) {
+    const { role, workspace } = new WorkspaceService(this.store).assertMembership(requester.id, workspaceId);
+    if (!role.isOwnerRole) throw forbidden();
+    const target = kind === 'MEMBER'
+      ? this.store.state.workspaceMemberships.find((item) => item.workspaceId === workspaceId && item.userId === id && !item.isDeleted)
+      : this.store.state.workspaceInvitations.find((item) => item.workspaceId === workspaceId && item.id === id && item.status === 'PENDING' && !item.isDeleted);
+    if (!target) throw notFound(kind === 'MEMBER' ? 'Workspace member' : 'Workspace invitation');
+    if ('userId' in target && (target.userId === requester.id || target.userId === workspace.ownerUserId ||
+      this.store.state.roles.some((item) => item.id === target.roleId && item.isOwnerRole) ||
+      !this.store.state.users.some((item) => item.id === target.userId && !item.isDeleted && item.meta?.service !== 'AUTOMATION'))) {
+      throw forbidden('This workspace member is protected.');
+    }
+    const beforeData = { roleId: target.roleId, status: target.status, isDeleted: target.isDeleted };
+    if (roleId !== undefined) {
+      target.roleId = this.assignableRole(workspaceId, roleId).id;
+    } else if ('userId' in target) {
+      target.isDeleted = true;
+    } else {
+      target.status = 'REVOKED';
+    }
+    new AuditService(this.store).write({
+      workspaceId,
+      actorUserId: requester.id,
+      action: roleId !== undefined ? 'USER.ROLE_CHANGED' : kind === 'MEMBER' ? 'USER.REMOVED_FROM_WORKSPACE' : 'USER.INVITATION_REVOKED',
+      entityType: kind === 'MEMBER' ? 'WorkspaceMembership' : 'WorkspaceInvitation',
+      entityId: target.id,
+      beforeData,
+      afterData: { roleId: target.roleId, status: target.status, isDeleted: target.isDeleted },
+    });
+    return { id, roleId: target.roleId, status: target.status };
   }
 
   updateProfile(requester: User, id: string, input: Partial<Pick<User, 'firstName' | 'lastName' | 'settings' | 'meta'>>) {

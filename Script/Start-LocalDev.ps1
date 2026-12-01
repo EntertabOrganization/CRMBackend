@@ -77,6 +77,13 @@ try {
     if (-not (Test-CurrentPrismaClient)) {
       throw 'The running CRM backend holds the Prisma engine open. Stop it with Ctrl+C in its terminal, then rerun npm run dev to regenerate the client.'
     }
+    $databaseScript = Join-Path $PSScriptRoot 'Database\LocalPostgres.ps1'
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $databaseScript health *> $null
+    if ($LASTEXITCODE -ne 0) {
+      Write-Host 'Local PostgreSQL is unavailable. Running database setup.'
+      & npm.cmd run db:setup
+      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
     Write-Host "CRM backend is already running at http://localhost:$port."
     exit 0
   }

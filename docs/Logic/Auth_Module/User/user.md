@@ -182,6 +182,7 @@ Rules:
 - roleId required before invite is sent
 - expires after 7 days
 - store token hash only
+- workspace owners can copy a pending invitation through `GET /api/v1/workspace-users/:id?kind=INVITATION`. The copied and emailed links share the invitation's expiration and single-use status.
 - resend invalidates previous token
 - only matching normalized verified email may accept
 - invitation proves email ownership for a new account; no second verification email required

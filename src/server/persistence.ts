@@ -552,6 +552,15 @@ export async function persistState(client: PrismaClient, before: DbState, after:
 
 /** Owning services may join an existing domain transaction without introducing a second commit. */
 export async function persistStateInTransaction(tx: Prisma.TransactionClient,before: DbState,after: DbState): Promise<void> {
+      const previousInvitations = new Set(before.workspaceInvitations.map((row) => row.id));
+      for (const invitation of after.workspaceInvitations.filter((row) => !previousInvitations.has(row.id))) {
+        const { workspaceId, email } = invitation;
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${'workspace-invitation:' + workspaceId + ':' + email}, 0))`;
+        const pending = await tx.workspaceInvitation.findMany({ where: { workspaceId, email, status: 'PENDING', isDeleted: false }, select: { id: true } });
+        if (pending.some((row) => !previousInvitations.has(row.id))) {
+          throw new AppError('CONCURRENCY_CONFLICT', 'Another invitation was created for this email. Reload and retry.', 409);
+        }
+      }
       const fileScopes = new Set<string>();
       for (const key of ['chatMessages', 'chatMessageVersions', 'fileStorages', 'fileFolders', 'driveFiles', 'driveFileVersions', 'uploadSessions', 'fileObjectGarbage', 'fileDeliveryGrants', 'fileAttachments', 'fileLocks', 'documentEditSessions', 'documentTemplates', 'documentTemplateRevisions', 'generatedDocuments', 'crmActivities', 'crmTimelineComments', 'catalogProductMedia', 'crmCustomFieldValues', 'filePermissionAssignments', 'filePublicLinks', 'storageAccessSources', 'retentionRecords', 'entitlementGrants', 'calendarEventFiles', 'taskResults', 'taskTemplates'] as const) {
         const previous = new Map(before[key].map(row => [row.id, row]));
@@ -613,6 +622,25 @@ export async function persistStateInTransaction(tx: Prisma.TransactionClient,bef
           Number(Boolean((b as { seriesBookingId?: string | null }).seriesBookingId)));
         const d = delegate(tx);
         for (const row of changed) {
+          const previous = beforeById.get(row.id);
+          if (key === 'workspaceInvitations' && previous) {
+            const old = previous as DbState['workspaceInvitations'][number];
+            const updated = await tx.workspaceInvitation.updateMany({
+              where: { id: old.id, status: old.status, roleId: old.roleId, tokenHash: old.tokenHash, expiresAt: old.expiresAt, isDeleted: old.isDeleted },
+              data: row as DbState['workspaceInvitations'][number],
+            });
+            if (!updated.count) throw new AppError('CONCURRENCY_CONFLICT', 'The invitation changed. Reload and retry.', 409);
+            continue;
+          }
+          if (key === 'workspaceMemberships' && previous) {
+            const old = previous as DbState['workspaceMemberships'][number];
+            const updated = await tx.workspaceMembership.updateMany({
+              where: { id: old.id, status: old.status, roleId: old.roleId, isDeleted: old.isDeleted },
+              data: row as DbState['workspaceMemberships'][number],
+            });
+            if (!updated.count) throw new AppError('CONCURRENCY_CONFLICT', 'The workspace membership changed. Reload and retry.', 409);
+            continue;
+          }
           // Existing Booking contact writes must use UPDATE. INSERT-before-conflict
           // triggers validate current publication/availability even for metadata-only
           // edits, incorrectly rejecting retained holds after page or policy changes.

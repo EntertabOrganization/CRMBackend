@@ -23,13 +23,13 @@ export function accountMailBody(kind: 'verify' | 'reset' | 'invite', token: stri
   if (kind === 'reset') {
     return ['Open this link within 1 hour to choose a new password:', link('/reset-password'), '', 'If you did not ask for this, ignore this email.'].join('\r\n');
   }
-  return ['You were invited to a workspace. Sign in with this email address, then open this link within 7 days:', link('/accept-invitation')].join('\r\n');
+  return ['You were invited to an EntertabCRM workspace. Open this link within 7 days to set up your account or sign in with your existing account:', link('/accept-invitation')].join('\r\n');
 }
 
 /**
  * Account email delivery. Real delivery reuses the SES/SMTP adapters configured for notifications. Without a real
  * provider, mail is only recorded (tests and local development); in production that is reported as an error.
- * Sending happens after the response so a slow provider cannot hold the serialized request queue.
+ * Delivery runs outside the serialized request queue. Callers that need delivery status can await it after committing.
  */
 export class AccountMailService extends MemoryMailService {
   async sendVerificationEmail(to: string, token: string, code?: string) {
@@ -44,6 +44,15 @@ export class AccountMailService extends MemoryMailService {
     this.dispatch({ to, subject: 'EntertabCRM workspace invitation', token }, () => accountMailBody('invite', token));
   }
 
+  /** The invitation is already committed. Report provider acceptance while preserving the shareable link on failure. */
+  async deliverInvitationEmail(to: string, token: string) {
+    const mail = { to, subject: 'EntertabCRM workspace invitation', token };
+    const provider = process.env.NOTIFICATION_EMAIL_PROVIDER;
+    if (provider === 'SES' || provider === 'SMTP') return this.deliver(provider, mail, () => accountMailBody('invite', token));
+    this.dispatch(mail, () => accountMailBody('invite', token));
+    return false;
+  }
+
   private dispatch(mail: SentMail, body: () => string) {
     const provider = process.env.NOTIFICATION_EMAIL_PROVIDER ?? '';
     if (provider !== 'SES' && provider !== 'SMTP') {
@@ -52,7 +61,7 @@ export class AccountMailService extends MemoryMailService {
       else console.error('Account email was not sent: set NOTIFICATION_EMAIL_PROVIDER to SES or SMTP.');
       return;
     }
-    const send = () => this.deliver(provider, mail, body);
+    const send = async () => { await this.deliver(provider, mail, body); };
     try {
       after(send);
     } catch {
@@ -72,9 +81,11 @@ export class AccountMailService extends MemoryMailService {
         { deliveryId: id, destination: mail.to, senderAddress, subject: mail.subject, body: body() },
       );
       if (!result.accepted) console.error(`Account email ${id} was not accepted: ${result.errorCode ?? 'UNKNOWN'}`);
+      return result.accepted;
     } catch (error) {
       // The address, token and code never reach the log.
       console.error(`Account email ${id} failed: ${error instanceof Error ? error.message : 'unknown error'}`);
+      return false;
     }
   }
 }

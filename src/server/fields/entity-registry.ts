@@ -113,6 +113,54 @@ const ESTIMATE_SYSTEM_FIELDS = [
   f('validUntil', 'Valid until', 'DATE'),
 ];
 
+export const USER_SYSTEM_FIELDS: SystemFieldDescriptor[] = [
+  f('firstName', 'First name', 'TEXT', { requirementCapable: false }),
+  f('lastName', 'Last name', 'TEXT', { requirementCapable: false }),
+  f('email', 'Email', 'TEXT', { requirementCapable: false, editable: false }),
+  f('status', 'Status', 'ENUM', { requirementCapable: false, editable: false }),
+];
+
+class UserEntityAdapter implements FieldCapableEntityAdapter {
+  readonly entityType: FieldEntityType = 'USER';
+  readonly label = 'User';
+  readonly supportsPipeline = false;
+
+  constructor(private readonly store: InMemoryStore, private readonly access: AccessService) {}
+
+  systemFields() {
+    return USER_SYSTEM_FIELDS.map((descriptor) => ({ ...descriptor }));
+  }
+
+  systemValues(record: unknown): Record<string, unknown> {
+    const source = record as Record<string, unknown>;
+    const values: Record<string, unknown> = {};
+    for (const descriptor of USER_SYSTEM_FIELDS) values[descriptor.key] = source[descriptor.key];
+    return values;
+  }
+
+  findRecord(workspaceId: string, entityId: string) {
+    const hasMembership = this.store.state.workspaceMemberships.some(
+      (m) => m.workspaceId === workspaceId && m.userId === entityId && !m.isDeleted,
+    );
+    if (!hasMembership) return undefined;
+    return this.store.state.users.find((u) => u.id === entityId && !u.isDeleted);
+  }
+
+  canRead(actor: ActorContext, entityId: string) {
+    if (!this.findRecord(actor.workspaceId, entityId)) return false;
+    return actor.role.isOwnerRole || actor.user.id === entityId || this.access.scopeFor(actor, 'workspace.read') !== null;
+  }
+
+  canUpdate(actor: ActorContext, entityId: string) {
+    if (!this.findRecord(actor.workspaceId, entityId)) return false;
+    return actor.role.isOwnerRole || actor.user.id === entityId || this.access.scopeFor(actor, 'workspace.update') !== null;
+  }
+
+  canCreate(actor: ActorContext) {
+    return actor.role.isOwnerRole || this.access.scopeFor(actor, 'workspace.update') !== null;
+  }
+}
+
 class CrmEntityAdapter implements FieldCapableEntityAdapter {
   constructor(
     readonly entityType: FieldEntityType,
@@ -177,11 +225,12 @@ export class FieldEntityRegistry {
   }
 }
 
-export function createCrmFieldEntityRegistry(_store: InMemoryStore, access: AccessService) {
+export function createCrmFieldEntityRegistry(store: InMemoryStore, access: AccessService) {
   return new FieldEntityRegistry()
     .register(new CrmEntityAdapter('LEAD', 'Lead', true, LEAD_SYSTEM_FIELDS, access))
     .register(new CrmEntityAdapter('CONTACT', 'Contact', false, CONTACT_SYSTEM_FIELDS, access))
     .register(new CrmEntityAdapter('COMPANY', 'Company', false, COMPANY_SYSTEM_FIELDS, access))
     .register(new CrmEntityAdapter('DEAL', 'Deal', true, DEAL_SYSTEM_FIELDS, access))
-    .register(new CrmEntityAdapter('ESTIMATE', 'Estimate', false, ESTIMATE_SYSTEM_FIELDS, access));
+    .register(new CrmEntityAdapter('ESTIMATE', 'Estimate', false, ESTIMATE_SYSTEM_FIELDS, access))
+    .register(new UserEntityAdapter(store, access));
 }
