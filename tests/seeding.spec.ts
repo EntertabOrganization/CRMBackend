@@ -2,7 +2,7 @@ const seedConfig = require('../Script/Seeding/seed-config');
 
 describe('database seed configuration', () => {
   it('uses the requested admin credentials', () => {
-    expect(seedConfig.ADMIN_EMAIL).toBe('Admin@entertab.com');
+    expect(seedConfig.ADMIN_EMAIL).toBe('admin@entertab.net');
     expect(seedConfig.ADMIN_PASSWORD).toBe('Admin@1234');
   });
 

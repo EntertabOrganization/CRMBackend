@@ -85,7 +85,7 @@ const baseDocument = {
         type: 'object',
         required: ['email', 'password'],
         example: {
-          email: 'Admin@entertab.com',
+          email: 'admin@entertab.net',
           password: 'Admin@1234',
         },
         properties: {

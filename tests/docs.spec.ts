@@ -6,7 +6,7 @@ describe('API documentation', () => {
     expect(openApiDocument.paths['/auth/signup'].post.requestBody).toBeTruthy();
     expect(openApiDocument.paths['/auth/me'].get.security).toEqual([{ bearerAuth: [] }]);
     expect(openApiDocument.components.schemas.SigninInput.example).toEqual({
-      email: 'Admin@entertab.com',
+      email: 'admin@entertab.net',
       password: 'Admin@1234',
     });
     expect(openApiDocument.paths['/workspaces']).toHaveProperty('get');
