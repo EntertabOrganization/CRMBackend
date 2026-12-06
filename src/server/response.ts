@@ -59,6 +59,7 @@ function translatePersistError(error: unknown): unknown {
   const collab = translateCollaborationPersistError(candidate);
   if (collab) return collab;
   if (candidate?.code === 'P2034' || /deadlock detected/.test(candidate?.message ?? '')) return new AppError('CONCURRENCY_CONFLICT', 'A concurrent change requires retrying this request.', 409);
+  if (candidate?.code === 'P2003') return new AppError('RECORD_IN_USE', 'Other records still use this item. Remove or reassign them first.', 409);
   if (candidate?.code === 'P2002') {
     const target = JSON.stringify(candidate.meta?.target ?? '');
     if (target.includes('sku_key')) return new AppError('PRODUCT_SKU_CONFLICT', 'This SKU is already used by another item in the workspace.', 409);

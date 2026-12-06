@@ -1,7 +1,5 @@
-import { Module } from '@nestjs/common';
 import { prisma } from '../prisma-client';
 import { PackRouter } from '../process-platform/http';
-import { nestControllers } from '../process-platform/nest-adapter';
 import { MarketingAudienceService } from './audience-service';
 import { MarketingConsentService } from './consent-service';
 import { MarketingChannelService } from './channel-service';
@@ -96,5 +94,3 @@ export const marketingPublicRouter = new PackRouter()
   .addPublic('GET', '/api/v1/public/marketing/track/:token', 'MarketingPublicController', c => marketingGrowth.track(c.params.token, c.query, ip(c.request.headers), c.request.headers.get('user-agent') ?? ''))
   .addSignedPublic('/api/v1/integrations/marketing/:provider/webhook', 'MarketingProviderWebhookController', c => marketingDeliveries.webhook(c.params.provider, c.request.headers, c.rawBody!));
 
-export class MarketingModule {}
-Module({ controllers: [...nestControllers(marketingRouter), ...nestControllers(marketingPublicRouter)] })(MarketingModule);

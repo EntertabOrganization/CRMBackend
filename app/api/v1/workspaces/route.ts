@@ -3,6 +3,8 @@ import { appContext } from '@/src/server/app-context';
 import { badRequest } from '@/src/server/errors';
 import { readJson, requireUser } from '@/src/server/request';
 import { route } from '@/src/server/response';
+import { prisma } from '@/src/server/prisma-client';
+import { activateWorkspacePlan, PLAN_TIERS, type PlanCode } from '@/src/server/billing/plan-setup';
 
 export async function GET(request: NextRequest) {
   return route(async () => {
@@ -17,7 +19,10 @@ export async function GET(request: NextRequest) {
 export async function POST(request: NextRequest) {
   return route(async () => {
     const user = await requireUser(request, appContext.store);
-    const body = await readJson<{ name: string; planCode?: string; paymentConfirmed?: boolean }>(request);
+    const body = await readJson<{ name: string; planCode?: string; period?: string; paymentConfirmed?: boolean }>(request);
+    const planCode = (body.planCode ?? 'basic').toLowerCase() as PlanCode;
+    const period = body.period === 'YEARLY' ? 'YEARLY' : 'MONTHLY';
+    if (body.planCode && !PLAN_TIERS.some((tier) => tier.code === planCode)) throw badRequest('PLAN_INVALID', 'Choose Basic, Professional or Advanced.');
     const hasExisting = appContext.store.state.workspaceMemberships.some(
       (m) => m.userId === user.id && m.status === 'ACTIVE' && !m.isDeleted,
     );
@@ -28,9 +33,14 @@ export async function POST(request: NextRequest) {
     if (body.planCode || body.paymentConfirmed) {
       workspace.meta = {
         ...(workspace.meta ?? {}),
-        planCode: body.planCode ?? 'PRO_WORKSPACE',
+        planCode,
+        billingPeriod: period,
         billingStatus: body.paymentConfirmed ? 'PAID' : 'TRIAL',
       };
+    }
+    // A confirmed payment starts the subscription straight away, with its paid invoice in the payment history.
+    if (body.paymentConfirmed) {
+      await activateWorkspacePlan(prisma, { workspaceId: workspace.id, planCode, period, actorUserId: user.id, legalName: workspace.name, email: user.email });
     }
     return workspace;
   });

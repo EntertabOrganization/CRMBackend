@@ -7,6 +7,8 @@
     "worker:process-platform": "node --env-file-if-exists=.env --import tsx src/server/process-platform/workers.ts",
     "dev": "powershell -NoProfile -ExecutionPolicy Bypass -File Script/Start-LocalDev.ps1",
     "start": "next start -p 3001",
+    "start:coolify": "node Script/Start-Coolify.cjs",
+    "build:coolify": "npm run prisma:generate && npm run build",
     "build": "node --max-old-space-size=8192 node_modules/next/dist/bin/next build",
     "typecheck": "node --max-old-space-size=8192 node_modules/typescript/bin/tsc --noEmit --project tsconfig.build.json",
     "pretest": "npm run db:start",
@@ -20,10 +22,12 @@
     "db:health": "powershell -NoProfile -ExecutionPolicy Bypass -File Script/Database/LocalPostgres.ps1 health",
     "prisma:generate": "prisma generate",
     "prisma:validate": "prisma validate",
+    "prisma:deploy": "prisma migrate deploy",
     "prisma:format": "prisma format",
     "seed:admin": "node Script/Seeding/SeedAdmin.js",
     "seed:permissions": "node Script/Seeding/SeedPermissions.js",
-    "seed:admin-permissions": "node Script/Seeding/SeedAdminPermissions.js"
+    "seed:admin-permissions": "node Script/Seeding/SeedAdminPermissions.js",
+    "seed:billing": "node --env-file-if-exists=.env --import tsx Script/Seeding/SeedBillingPlans.ts"
   },
   "dependencies": {
     "@nestjs/common": "^11.2.7",
@@ -35,9 +39,11 @@
     "jose": "^6.1.0",
     "jsonwebtoken": "^9.0.3",
     "next": "^15.5.4",
+    "prisma": "^6.16.2",
     "reflect-metadata": "^0.2.2",
     "rrule": "^2.8.1",
     "rxjs": "^7.8.2",
+    "tsx": "^4.23.15",
     "zod": "^4.1.11"
   },
   "devDependencies": {
@@ -45,9 +51,7 @@
     "@types/node": "^24.5.2",
     "@types/react": "19.3.0",
     "jest": "^30.1.3",
-    "prisma": "^6.16.2",
     "ts-jest": "^29.4.4",
-    "tsx": "^4.23.15",
     "typescript": "^5.9.2"
   }
 }

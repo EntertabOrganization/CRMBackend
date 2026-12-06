@@ -17,7 +17,7 @@ Read root `AGENTS.md` before working on a module. Jest discovers both `.spec.ts`
 
 The backend uses the project-local PostgreSQL 18 cluster under `.local-postgres/data-utf8`. The incomplete Windows service cluster at `D:\Applications\PostgreSql\data` is not modified. PostgreSQL binaries default to `D:\Applications\PostgreSql\bin`; set `POSTGRES_BIN` to use another installation.
 
-Port 3000 belongs to the frontend. The backend always starts on [http://localhost:3001](http://localhost:3001).
+Port 3000 belongs to the frontend. The local backend starts on [http://localhost:3001](http://localhost:3001).
 
 ```powershell
 npm install
@@ -39,6 +39,23 @@ npm run db:stop
 ```
 
 The readiness endpoint is `GET /api/v1/health/ready`. A database outage returns a sanitized `503 DATABASE_UNAVAILABLE` response instead of an unhandled error.
+
+## Coolify deployment with Railpack
+
+In the Coolify project, create `staging` and `production` environments. Give each environment its own backend application, frontend application, PostgreSQL database, persistent file volume, and runtime secrets. Verify staging before promoting the same revision to production. Use the Railpack build strategy for both Git repositories and set `RAILPACK_NODE_VERSION=24` as a build variable.
+
+| Application | Build command | Start command | Port | Health check |
+| --- | --- | --- | --- | --- |
+| `crm-backend` | `npm run build:coolify` | `exec node Script/Start-Coolify.cjs` | `3001` | `/api/v1/health/ready` |
+| `crm-frontend` | `npm run build` | `npm run start:coolify` | `3000` | `/login` |
+
+- Set `PORT` to the matching internal port and configure it under Ports Exposes. Keep one backend instance per environment. The backend start command runs the API and PostgreSQL worker in the same container. Give Coolify a stop grace period of at least 25 seconds so both processes can drain.
+- Attach a persistent volume at `/data/crm-files` to the backend application and set `FILE_OBJECT_ROOT=/data/crm-files`. The two processes share that path. For uploads, configure `FILE_PROCESSOR_URL`, `FILE_PROCESSOR_TOKEN`, and `INTERNAL_JOB_TOKEN`. Configure scheduled tasks on the backend application to POST to the local `upload-processing`, `upload-cleanup`, and `file-object-garbage` job endpoints with `x-internal-job-token`. [File job routes and limits](src/server/collab/files/FILES.md)
+- Set the backend's `DATABASE_URL` to the database for that environment and `APP_ENV` to `staging` or `production`. Enable `CRM_RUN_MIGRATIONS=true` only after approving the target. On startup the new revision runs `prisma migrate deploy` before either process starts. For a separately managed migration step, use `npm run prisma:deploy` from the new revision and keep the startup flag disabled. The migration role needs permission to install `btree_gist` for the calendar migration.
+- Give the frontend a public HTTPS domain and set its origin as backend `APP_FRONTEND_URL`. Set frontend `CRM_BACKEND_URL` to a reachable API URL in the same environment. Use a private service address when configured, or the API HTTPS domain. API `APP_URL` should use that public API origin for guest invitation links and billing return pages. Public callbacks require a reachable HTTPS API URL.
+- PostgreSQL owns the worker queue, schedules, and leases. This deployment can start without Redis. Request limits backed by memory apply per process.
+
+Coolify documents the [Railpack command fields](https://coolify.io/docs/applications/builds/railpack), [persistent volumes](https://coolify.io/docs/applications/configuration/persistent-storage), and [health checks](https://coolify.io/docs/applications/configuration/health-checks).
 
 ## Validation
 
@@ -82,7 +99,7 @@ Specifications: `docs/Logic/TrueCRM_Final_Modules_Codex_Pack`. Domain code: `src
 
 ### Final-module integration completion (2026-10-16; runtime tests deferred)
 
-Migration `202610220001_final_module_integrations` adds provider-customer references, transient encrypted AI stream buffers and encrypted external-email delivery records. It has not been applied by the implementation agent. Deploy only through the normal authorized migration process.
+Migration `202610220001_final_module_integrations` adds provider-customer references, transient encrypted AI stream buffers and encrypted external-email delivery records. It applied successfully on the disposable PostgreSQL database used for the Coolify startup smoke check. Staging and production apply migrations through the deployment process above.
 
 - Protected console actions accept a recent MFA assertion per request. The assertion is not persisted in browser storage. Configure the MFA issuer and `PLATFORM_MFA_VERIFIER_SECRET` before using these actions.
 - `POST /api/v1/billing/payment-method/change` accepts `{accountId,providerId:"stripe"|"xpay",idempotencyKey}` and returns a provider-hosted setup URL. `POST /api/v1/billing/payment-method/setups/:setupId/refresh` confirms setup by authenticated provider lookup. Customer references are server-owned and Workspace-scoped. These flows never mark invoices paid or enable automatic charges. Setup contracts: [Stripe Checkout](https://docs.stripe.com/api/checkout/sessions/create), [XPay Checkout](https://docs.xpay.app/en/api-reference/checkout-sessions/createCheckoutSession).

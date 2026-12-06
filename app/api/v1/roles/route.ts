@@ -9,7 +9,7 @@ export async function GET(request: NextRequest) {
     const user = await requireUser(request, appContext.store);
     const workspaceId = workspaceHeader(request);
     if (!workspaceId) throw badRequest('WORKSPACE_REQUIRED', 'X-Workspace-Id is required.');
-    return appContext.roles.list(user, workspaceId);
+    return appContext.roles.list(user, workspaceId, request.nextUrl.searchParams.get('deleted') === '1');
   });
 }
 

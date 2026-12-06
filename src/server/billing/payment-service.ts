@@ -170,7 +170,14 @@ export class BillingPaymentService {
     if (!invoice) throw notFound('Invoice');
     const [lines, payments, refunds] = await Promise.all([this.db.billingInvoiceLine.findMany({ where: { invoiceId: invoice.id } }), this.db.billingPayment.findMany({ where: { invoiceId: invoice.id }, orderBy: { occurredAt: 'asc' } }),
       this.db.billingRefund.findMany({ where: { paymentId: { in: (await this.db.billingPayment.findMany({ where: { invoiceId: invoice.id }, select: { id: true } })).map(p => p.id) } } })]);
-    return { ...invoice, balance: invoice.total.sub(invoice.paid).toFixed(), lines, payments, refunds };
+    // The invoice template shows who was billed and for which plan.
+    const [account, subscription] = await Promise.all([
+      this.db.billingAccount.findUnique({ where: { id: invoice.billingAccountId }, select: { legalIdentity: true, billingCurrency: true } }),
+      invoice.subscriptionId ? this.db.billingSubscription.findUnique({ where: { id: invoice.subscriptionId }, select: { planVersionId: true, status: true } }) : null,
+    ]);
+    const version = subscription?.planVersionId ? await this.db.billingPlanVersion.findUnique({ where: { id: subscription.planVersionId }, select: { planId: true } }) : null;
+    const plan = version ? await this.db.billingPlan.findUnique({ where: { id: version.planId }, select: { code: true, name: true } }) : null;
+    return { ...invoice, balance: invoice.total.sub(invoice.paid).toFixed(), lines, payments, refunds, billedTo: account?.legalIdentity ?? null, plan };
   }
   /** Generic checkout quote for a purchase, plan change or top-up already prepared by the owning service. */
   async checkoutQuote(actor: Principal, quoteId: string) {

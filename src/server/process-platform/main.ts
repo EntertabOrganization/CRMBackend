@@ -9,8 +9,8 @@ import { SpaModule } from '../spa/spa.module';
 import { WorkflowsModule } from '../workflows/workflows.module';
 import { InventoryModule } from '../inventory/inventory.module';
 import { CommerceModule } from '../commerce/commerce.module';
-import { MarketingModule } from '../marketing/routes';
-import { HrModule } from '../hr/routes';
+import { MarketingModule } from '../marketing/marketing.module';
+import { HrModule } from '../hr/hr.module';
 import { SitesModule } from '../sites/routes';
 import { prisma } from '../prisma-client';
 

@@ -200,6 +200,42 @@ export class UserService {
     return { id, roleId: target.roleId, status: target.status };
   }
 
+  /** Members removed from the workspace: their accounts stay, only the membership is recycled. */
+  removedMembers(requester: User, workspaceId: string) {
+    const { role } = new WorkspaceService(this.store).assertMembership(requester.id, workspaceId);
+    if (!role.isOwnerRole) throw forbidden();
+    return this.store.state.workspaceMemberships
+      .filter((item) => item.workspaceId === workspaceId && item.isDeleted)
+      .map((item) => {
+        const user = this.store.state.users.find((candidate) => candidate.id === item.userId);
+        const memberRole = this.store.state.roles.find((candidate) => candidate.id === item.roleId);
+        return user ? { id: user.id, firstName: user.firstName, lastName: user.lastName, email: user.email, roleName: memberRole?.name ?? 'Member', roleDeleted: Boolean(memberRole?.isDeleted) } : null;
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null);
+  }
+
+  changeRemovedMember(requester: User, workspaceId: string, userId: string, action: 'restore' | 'purge') {
+    const { role } = new WorkspaceService(this.store).assertMembership(requester.id, workspaceId);
+    if (!role.isOwnerRole) throw forbidden();
+    const membership = this.store.state.workspaceMemberships.find((item) => item.workspaceId === workspaceId && item.userId === userId && item.isDeleted);
+    if (!membership) throw notFound('Removed workspace member');
+    if (action === 'restore') {
+      const memberRole = this.store.state.roles.find((item) => item.id === membership.roleId);
+      if (!memberRole || memberRole.isDeleted) throw conflict('ROLE_DELETED', "Restore this member's role from the roles recycle bin first.");
+      membership.isDeleted = false;
+    } else {
+      this.store.state.workspaceMemberships = this.store.state.workspaceMemberships.filter((item) => item.id !== membership.id);
+    }
+    new AuditService(this.store).write({
+      workspaceId,
+      actorUserId: requester.id,
+      action: action === 'restore' ? 'USER.RESTORED_TO_WORKSPACE' : 'USER.MEMBERSHIP_PURGED',
+      entityType: 'WorkspaceMembership',
+      entityId: membership.id,
+    });
+    return { id: userId };
+  }
+
   updateProfile(requester: User, id: string, input: Partial<Pick<User, 'firstName' | 'lastName' | 'settings' | 'meta'>>) {
     if (requester.id !== id) throw forbidden();
     const user = this.store.state.users.find((item) => item.id === id && !item.isDeleted);

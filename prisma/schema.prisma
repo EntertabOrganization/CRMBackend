@@ -2895,6 +2895,8 @@ model WorkspaceTeam {
   workspaceId String @map("workspace_id") @db.Uuid
   name        String
   description String?
+  isDeleted   Boolean   @default(false) @map("is_deleted")
+  deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(6)
   workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   parents     WorkspaceTeamEdge[] @relation("TeamChild")
   children    WorkspaceTeamEdge[] @relation("TeamParent")
@@ -2902,6 +2904,7 @@ model WorkspaceTeam {
 
   @@unique([workspaceId, id])
   @@index([workspaceId, name, id])
+  @@index([workspaceId, isDeleted])
   @@map("workspace_teams")
 }
 
@@ -10958,4 +10961,21 @@ model AiExtraction {
 
   @@index([workspaceId, state])
   @@map("ai_extractions")
+}
+
+/// Second-language (Arabic) names for workspace entities such as pipelines, stages, roles and teams.
+model EntityTranslation {
+  id          String   @id @default(uuid()) @db.Uuid
+  workspaceId String   @map("workspace_id") @db.Uuid
+  entityType  String   @map("entity_type")
+  entityId    String   @map("entity_id")
+  field       String   @default("name")
+  locale      String
+  value       String
+  updatedBy   String?  @map("updated_by") @db.Uuid
+  updatedAt   DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@unique([workspaceId, entityType, entityId, field, locale])
+  @@index([workspaceId, entityType])
+  @@map("entity_translations")
 }

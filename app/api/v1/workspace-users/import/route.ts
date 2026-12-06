@@ -19,7 +19,7 @@ const upload = z.object({
       }),
     )
     .min(1)
-    .max(250),
+    .max(2000),
 });
 
 export async function POST(request: NextRequest) {

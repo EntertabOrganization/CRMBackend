@@ -30,6 +30,7 @@ export const authRateLimitPolicies = {
   refresh: { scope: 'auth.refresh', limit: 60, windowMs: 15 * 60 * 1000 },
   forgotPassword: { scope: 'auth.forgot-password', limit: 5, windowMs: 60 * 60 * 1000 },
   resetPassword: { scope: 'auth.reset-password', limit: 10, windowMs: 60 * 60 * 1000 },
+  changePassword: { scope: 'auth.change-password', limit: 10, windowMs: 15 * 60 * 1000 },
   googleAuth: { scope: 'auth.google', limit: 20, windowMs: 15 * 60 * 1000 },
   logout: { scope: 'auth.logout', limit: 60, windowMs: 15 * 60 * 1000 },
   logoutAll: { scope: 'auth.logout-all', limit: 20, windowMs: 15 * 60 * 1000 },

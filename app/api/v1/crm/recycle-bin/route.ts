@@ -7,7 +7,7 @@ import { requireWorkspaceContext } from '@/src/server/route-helpers';
 
 function entity(request: NextRequest) {
   const type = request.nextUrl.searchParams.get('entityType');
-  if (type !== 'LEAD' && type !== 'DEAL') throw badRequest('CRM_ENTITY_INVALID', 'Choose LEAD or DEAL.');
+  if (type !== 'LEAD' && type !== 'DEAL' && type !== 'CONTACT' && type !== 'COMPANY') throw badRequest('CRM_ENTITY_INVALID', 'Choose LEAD, DEAL, CONTACT or COMPANY.');
   return type;
 }
 

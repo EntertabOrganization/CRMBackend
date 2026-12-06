@@ -1,7 +1,5 @@
-import { Module } from '@nestjs/common';
 import { prisma } from '../prisma-client';
 import { PackRouter } from '../process-platform/http';
-import { nestControllers } from '../process-platform/nest-adapter';
 import { HrPeopleService } from './people-service';
 import { HrScheduleService } from './schedule-service';
 import { HrWorktimeService } from './worktime-service';
@@ -102,5 +100,3 @@ export const hrRouter = new PackRouter()
   .add('POST', H + '/privacy/legal-holds', 'HrReportsController', c => hrInsights.legalHold(c.actor, c.body), 201)
   .add('POST', H + '/privacy/retention/apply', 'HrReportsController', c => hrInsights.applyRetention(c.actor, c.body));
 
-export class HrModule {}
-Module({ controllers: nestControllers(hrRouter) })(HrModule);

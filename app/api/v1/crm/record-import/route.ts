@@ -15,7 +15,8 @@ const upload = z.object({
     company: z.string().trim().max(255).optional(),
     amount: z.number().finite().nonnegative().optional(),
     currency: z.string().regex(/^[A-Z]{3}$/).optional(),
-  })).min(1).max(250),
+    stage: z.string().trim().max(120).optional(),
+  })).min(1).max(2000),
 });
 
 export async function POST(request: NextRequest) {
@@ -31,7 +32,11 @@ export async function POST(request: NextRequest) {
     return appContext.store.atomicSync(() => {
       rows.forEach((row, index) => {
         const key = requestKey && `${requestKey}:${index}`;
-        const placement = { title: row.name, pipelineId, currencyCode: row.currency };
+        const stage = row.stage
+          ? appContext.store.state.crmStages.find((item) => item.pipelineId === pipelineId && item.isActive && item.name.trim().toLowerCase() === row.stage!.toLowerCase())
+          : undefined;
+        if (row.stage && !stage) throw badRequest('CRM_IMPORT_STAGE_UNKNOWN', `Row ${index + 2}: the stage “${row.stage}” is not in this pipeline.`);
+        const placement = { title: row.name, pipelineId, currencyCode: row.currency, ...(stage ? { stageId: stage.id } : {}) };
         if (entityType === 'LEAD') {
           appContext.crm.createLead(user, workspaceId, { ...placement, companyName: row.company, estimatedAmount: row.amount }, key);
           return;

@@ -386,6 +386,29 @@ export class CrmPipelineService {
     return stage;
   }
 
+  /** Puts a pipeline's active stages in the given order (drag and drop in stage settings or on the board). */
+  reorderStages(actor: User, workspaceId: string, pipelineId: string, stageIds: string[]) {
+    this.assertPipelineManager(actor.id, workspaceId);
+    const pipeline = this.activePipeline(workspaceId, pipelineId);
+    const stages = this.store.state.crmStages.filter((item) => item.pipelineId === pipeline.id && item.isActive);
+    const ordered = [...new Set(stageIds)];
+    if (ordered.length !== stages.length || ordered.some((id) => !stages.some((stage) => stage.id === id))) {
+      throw badRequest('CRM_STAGE_ORDER_INVALID', 'Send every active stage of the pipeline exactly once.');
+    }
+    const before = stages.map((stage) => ({ id: stage.id, position: stage.position }));
+    ordered.forEach((id, index) => {
+      const stage = stages.find((item) => item.id === id)!;
+      if (stage.position === index + 1) return;
+      stage.position = index + 1;
+      stage.updatedAt = now();
+      stage.version += 1;
+    });
+    pipeline.updatedAt = now();
+    pipeline.version += 1;
+    new AuditService(this.store).write({ workspaceId, actorUserId: actor.id, action: 'CRM.STAGES.REORDERED', entityType: 'CrmPipeline', entityId: pipeline.id, beforeData: before, afterData: ordered.map((id, index) => ({ id, position: index + 1 })) });
+    return stages.sort((a, b) => a.position - b.position);
+  }
+
   renamePipeline(actor: User, workspaceId: string, id: string, name: string) {
     this.assertPipelineManager(actor.id, workspaceId);
     const pipeline = this.activePipeline(workspaceId, id);

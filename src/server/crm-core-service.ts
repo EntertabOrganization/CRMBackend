@@ -770,12 +770,21 @@ export class CrmCoreService {
     return this.softDeleteRecord(actor, workspaceId, deal, 'CrmDeal', 'CRM.DEAL.SOFT_DELETED');
   }
 
-  recycleBin(actor: User, workspaceId: string, entityType: 'LEAD' | 'DEAL', pipelineId?: string) {
+  private recycledCollection(entityType: CrmRecordEntityType): ResponsibleRecord[] {
+    const state = this.store.state;
+    if (entityType === 'LEAD') return state.crmLeads;
+    if (entityType === 'DEAL') return state.crmDeals;
+    if (entityType === 'CONTACT') return state.crmContacts;
+    return state.crmCompanies;
+  }
+
+  recycleBin(actor: User, workspaceId: string, entityType: CrmRecordEntityType, pipelineId?: string) {
     const permission = `crm.${entityType.toLowerCase()}.delete`;
     this.permissionScope(actor.id, workspaceId, permission);
-    const records = entityType === 'LEAD' ? this.store.state.crmLeads : this.store.state.crmDeals;
+    const records = this.recycledCollection(entityType);
     return records.filter((record) => {
-      if (record.workspaceId !== workspaceId || !record.isDeleted || (pipelineId && record.pipelineId !== pipelineId)) return false;
+      if (record.workspaceId !== workspaceId || !record.isDeleted) return false;
+      if (pipelineId && 'pipelineId' in record && record.pipelineId !== pipelineId) return false;
       try {
         this.assertRecordPermission(actor.id, workspaceId, permission, record);
         return true;
@@ -785,9 +794,9 @@ export class CrmCoreService {
     });
   }
 
-  changeRecycledRecords(actor: User, workspaceId: string, entityType: 'LEAD' | 'DEAL', action: 'restore' | 'purge', ids: string[]) {
+  changeRecycledRecords(actor: User, workspaceId: string, entityType: CrmRecordEntityType, action: 'restore' | 'purge', ids: string[]) {
     return this.store.atomicSync(() => {
-      const records = entityType === 'LEAD' ? this.store.state.crmLeads : this.store.state.crmDeals;
+      const records = this.recycledCollection(entityType);
       const targets = [...new Set(ids)].map((id) => {
         const record = records.find((item) => item.id === id && item.workspaceId === workspaceId && item.isDeleted);
         if (!record) throw notFound(`CRM_${entityType}`);
@@ -796,7 +805,7 @@ export class CrmCoreService {
       });
       if (action === 'restore') {
         for (const record of targets) {
-          this.restoreDeletedRecord(actor, workspaceId, record, this.entityClass(entityType), `CRM.${entityType}.RESTORED`);
+          this.restoreDeletedRecord(actor, workspaceId, record as CrmContact | CrmCompany | CrmLead | CrmDeal, this.entityClass(entityType), `CRM.${entityType}.RESTORED`);
         }
         return { count: targets.length };
       }
@@ -806,9 +815,22 @@ export class CrmCoreService {
         state.crmLeadCommunications = state.crmLeadCommunications.filter((item) => !remove.has(item.leadId));
         state.crmLeadContacts = state.crmLeadContacts.filter((item) => !remove.has(item.leadId));
         state.crmLeads = state.crmLeads.filter((item) => !remove.has(item.id));
-      } else {
+      } else if (entityType === 'DEAL') {
         state.crmDealContacts = state.crmDealContacts.filter((item) => !remove.has(item.dealId));
         state.crmDeals = state.crmDeals.filter((item) => !remove.has(item.id));
+      } else if (entityType === 'CONTACT') {
+        state.crmContactCommunications = state.crmContactCommunications.filter((item) => !remove.has(item.contactId));
+        state.crmContactCompanies = state.crmContactCompanies.filter((item) => !remove.has(item.contactId));
+        state.crmLeadContacts = state.crmLeadContacts.filter((item) => !remove.has(item.contactId));
+        state.crmDealContacts = state.crmDealContacts.filter((item) => !remove.has(item.contactId));
+        state.crmContacts = state.crmContacts.filter((item) => !remove.has(item.id));
+      } else {
+        state.crmCompanyCommunications = state.crmCompanyCommunications.filter((item) => !remove.has(item.companyId));
+        state.crmContactCompanies = state.crmContactCompanies.filter((item) => !remove.has(item.companyId));
+        for (const row of [...state.crmLeads, ...state.crmDeals] as { companyId?: string | null }[]) {
+          if (row.companyId && remove.has(row.companyId)) row.companyId = null;
+        }
+        state.crmCompanies = state.crmCompanies.filter((item) => !remove.has(item.id));
       }
       state.crmRecordObservers = state.crmRecordObservers.filter((item) => item.entityType !== entityType || !remove.has(item.recordId));
       state.crmCustomFieldValues = state.crmCustomFieldValues.filter((item) => item.entityType !== entityType || !remove.has(item.entityId));

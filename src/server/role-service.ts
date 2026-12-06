@@ -12,9 +12,62 @@ export class RoleService {
     return this.store.state.permissions.filter((permission) => !permission.isDeleted);
   }
 
-  list(user: User, workspaceId: string) {
+  list(user: User, workspaceId: string, deleted = false) {
+    const { role } = new WorkspaceService(this.store).assertMembership(user.id, workspaceId);
+    if (deleted && !role.isOwnerRole) throw forbidden();
+    return this.store.state.roles.filter((item) => item.workspaceId === workspaceId && item.isDeleted === deleted);
+  }
+
+  /** One role with the people who hold it and the permissions it grants (the owner role grants everything). */
+  detail(user: User, workspaceId: string, roleId: string) {
     new WorkspaceService(this.store).assertMembership(user.id, workspaceId);
-    return this.store.state.roles.filter((role) => role.workspaceId === workspaceId && !role.isDeleted);
+    const role = this.store.state.roles.find((item) => item.id === roleId && item.workspaceId === workspaceId);
+    if (!role) throw notFound('Role');
+    const state = this.store.state;
+    const members = state.workspaceMemberships
+      .filter((item) => item.workspaceId === workspaceId && item.roleId === roleId && !item.isDeleted)
+      .map((item) => {
+        const person = state.users.find((candidate) => candidate.id === item.userId);
+        return person ? { id: person.id, firstName: person.firstName, lastName: person.lastName, email: person.email, status: item.status } : null;
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null);
+    const active = this.permissions();
+    const granted = role.isOwnerRole
+      ? active.map((permission) => ({ permission, scope: 'WORKSPACE' as PermissionScope }))
+      : state.rolePermissions
+        .filter((item) => item.roleId === roleId && !item.isDeleted)
+        .map((item) => ({ permission: active.find((candidate) => candidate.id === item.permissionId), scope: item.scope }))
+        .filter((item): item is { permission: (typeof active)[number]; scope: PermissionScope } => Boolean(item.permission));
+    return {
+      ...role,
+      members,
+      permissions: granted.map(({ permission, scope }) => ({ id: permission.id, key: permission.key, name: permission.name, description: permission.description ?? null, module: permission.module, scope })),
+      totalPermissions: active.length,
+    };
+  }
+
+  /** Renames or re-describes a custom role; the owner role stays fixed. */
+  update(user: User, workspaceId: string, roleId: string, input: { name?: string; description?: string | null }) {
+    const { role: actorRole } = new WorkspaceService(this.store).assertMembership(user.id, workspaceId);
+    if (!actorRole.isOwnerRole) throw forbidden();
+    const role = this.store.state.roles.find((item) => item.id === roleId && item.workspaceId === workspaceId && !item.isDeleted);
+    if (!role) throw notFound('Role');
+    if (role.isOwnerRole) throw forbidden('Owner/Admin role is protected.');
+    const before = { name: role.name, description: role.description };
+    if (input.name !== undefined) role.name = requireText(input.name, 'name');
+    if (input.description !== undefined) role.description = input.description ? String(input.description).slice(0, 1000) : null;
+    new AuditService(this.store).write({ workspaceId, actorUserId: user.id, action: 'ROLE.UPDATED', entityType: 'Role', entityId: roleId, beforeData: before, afterData: { name: role.name, description: role.description } });
+    return role;
+  }
+
+  restore(user: User, workspaceId: string, roleId: string) {
+    const { role: actorRole } = new WorkspaceService(this.store).assertMembership(user.id, workspaceId);
+    if (!actorRole.isOwnerRole) throw forbidden();
+    const role = this.store.state.roles.find((item) => item.id === roleId && item.workspaceId === workspaceId && item.isDeleted);
+    if (!role) throw notFound('Role');
+    role.isDeleted = false;
+    new AuditService(this.store).write({ workspaceId, actorUserId: user.id, action: 'ROLE.RESTORED', entityType: 'Role', entityId: roleId });
+    return role;
   }
 
   create(user: User, workspaceId: string, input: { name: string; description?: string | null }) {

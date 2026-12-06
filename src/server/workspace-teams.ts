@@ -10,8 +10,15 @@ import { workspaceHeader } from './request';
 const pageSize = 50;
 const uuid = z.uuid();
 export const teamInput = z.object({ name: z.string().trim().min(1).max(120), description: z.string().trim().max(1000).optional() });
+/** Creation may place the team in the hierarchy and staff it in the same transaction. */
+export const teamCreateInput = teamInput.extend({
+  parentIds: z.array(uuid).max(20).optional(),
+  childIds: z.array(uuid).max(50).optional(),
+  memberIds: z.array(uuid).max(200).optional(),
+});
 export const teamChange = z.discriminatedUnion('action', [
   teamInput.extend({ action: z.literal('edit') }),
+  z.object({ action: z.literal('restore') }),
   z.object({ action: z.enum(['addParent', 'removeParent', 'addChild', 'removeChild']), teamId: uuid }),
   z.object({ action: z.enum(['addMember', 'removeMember']), userId: uuid }),
 ]);
@@ -46,10 +53,13 @@ function page<T>(items: T[], key: (item: T) => string) {
 }
 
 export async function listTeams({ tx, workspaceId, canManage }: Context, params: URLSearchParams) {
+  if (params.get('tree') === '1') return teamTree({ tx, workspaceId, canManage });
+  const deleted = params.get('deleted') === '1';
+  if (deleted && !canManage) throw forbidden();
   const search = (params.get('q') ?? '').trim().slice(0, 120);
   const cursor = params.has('cursor') ? uuid.parse(params.get('cursor')) : undefined;
   const items = await tx.workspaceTeam.findMany({
-    where: { workspaceId, name: search ? { contains: search, mode: 'insensitive' } : undefined },
+    where: { workspaceId, isDeleted: deleted, name: search ? { contains: search, mode: 'insensitive' } : undefined },
     orderBy: [{ name: 'asc' }, { id: 'asc' }],
     ...(cursor ? { cursor: { workspaceId_id: { workspaceId, id: cursor } }, skip: 1 } : {}),
     take: pageSize + 1,
@@ -57,9 +67,28 @@ export async function listTeams({ tx, workspaceId, canManage }: Context, params:
   return { ...page(items, (item) => item.id), canManage };
 }
 
-async function findTeam({ tx, workspaceId }: Context, id: string) {
+/** Every live team with its edges and members, for the hierarchy tree. Bounded so one workspace cannot stall the page. */
+async function teamTree({ tx, workspaceId, canManage }: Pick<Context, 'tx' | 'workspaceId' | 'canManage'>) {
+  const teams = await tx.workspaceTeam.findMany({ where: { workspaceId, isDeleted: false }, orderBy: [{ name: 'asc' }, { id: 'asc' }], take: 1000 });
+  const ids = teams.map((team) => team.id);
+  const [edges, members] = await Promise.all([
+    tx.workspaceTeamEdge.findMany({ where: { workspaceId, parentId: { in: ids }, childId: { in: ids } }, select: { parentId: true, childId: true } }),
+    tx.workspaceTeamMember.findMany({
+      where: { workspaceId, teamId: { in: ids }, membership: { isDeleted: false, status: 'ACTIVE', user: { isDeleted: false } } },
+      select: { teamId: true, membership: { select: { user: { select: { id: true, firstName: true, lastName: true } } } } },
+    }),
+  ]);
+  return {
+    teams,
+    edges,
+    members: members.map(({ teamId, membership: { user } }) => ({ teamId, id: user.id, name: `${user.firstName} ${user.lastName}`.trim() })),
+    canManage,
+  };
+}
+
+async function findTeam({ tx, workspaceId }: Context, id: string, deleted = false) {
   const team = await tx.workspaceTeam.findUnique({ where: { workspaceId_id: { workspaceId, id: uuid.parse(id) } } });
-  if (!team) throw notFound('Team');
+  if (!team || team.isDeleted !== deleted) throw notFound('Team');
   return team;
 }
 
@@ -80,7 +109,7 @@ export async function getTeam(ctx: Context, id: string, params: URLSearchParams)
   }
   const side = relation === 'parents' ? 'parentId' : 'childId';
   const edges = await tx.workspaceTeamEdge.findMany({
-    where: { workspaceId, ...(relation === 'parents' ? { childId: id } : { parentId: id }), [side]: cursor ? { gt: cursor } : undefined },
+    where: { workspaceId, ...(relation === 'parents' ? { childId: id, parent: { isDeleted: false } } : { parentId: id, child: { isDeleted: false } }), [side]: cursor ? { gt: cursor } : undefined },
     orderBy: { [side]: 'asc' },
     take: pageSize + 1,
     include: { parent: true, child: true },
@@ -89,14 +118,41 @@ export async function getTeam(ctx: Context, id: string, params: URLSearchParams)
   return { team, ...page(teams, (item) => item.id) };
 }
 
-export async function createTeam({ tx, workspaceId, userId }: Context, input: z.infer<typeof teamInput>) {
-  const team = await tx.workspaceTeam.create({ data: { workspaceId, ...input } });
+export async function createTeam(ctx: Context, input: z.infer<typeof teamCreateInput>) {
+  const { tx, workspaceId, userId } = ctx;
+  const { parentIds = [], childIds = [], memberIds = [], ...fields } = input;
+  const team = await tx.workspaceTeam.create({ data: { workspaceId, name: fields.name, description: fields.description || null } });
   await tx.auditLog.create({ data: { workspaceId, actorUserId: userId, action: 'WORKSPACE.TEAM.CREATED', entityType: 'WorkspaceTeam', entityId: team.id, afterData: input } });
+  // A brand-new team has no edges yet, so parents and children can only form a cycle through each other.
+  if (parentIds.some((id) => childIds.includes(id))) throw badRequest('TEAM_CYCLE', 'A team cannot be both a parent and a child of the new team.');
+  for (const parentId of [...new Set(parentIds)]) await updateTeam(ctx, team.id, { action: 'addParent', teamId: parentId });
+  for (const childId of [...new Set(childIds)]) await updateTeam(ctx, team.id, { action: 'addChild', teamId: childId });
+  for (const memberId of [...new Set(memberIds)]) await updateTeam(ctx, team.id, { action: 'addMember', userId: memberId });
   return team;
+}
+
+/** Soft delete hides the team and keeps its links for a restore; hard delete removes a recycled team for good. */
+export async function deleteTeam(ctx: Context, id: string, hard: boolean) {
+  const { tx, workspaceId, userId } = ctx;
+  if (hard) {
+    await findTeam(ctx, id, true);
+    await tx.workspaceTeam.delete({ where: { workspaceId_id: { workspaceId, id } } });
+  } else {
+    await findTeam(ctx, id);
+    await tx.workspaceTeam.update({ where: { workspaceId_id: { workspaceId, id } }, data: { isDeleted: true, deletedAt: new Date() } });
+  }
+  await tx.auditLog.create({ data: { workspaceId, actorUserId: userId, action: hard ? 'WORKSPACE.TEAM.HARD_DELETED' : 'WORKSPACE.TEAM.SOFT_DELETED', entityType: 'WorkspaceTeam', entityId: id } });
+  return { id };
 }
 
 export async function updateTeam(ctx: Context, id: string, input: Change) {
   const { tx, workspaceId, userId } = ctx;
+  if (input.action === 'restore') {
+    await findTeam(ctx, id, true);
+    const team = await tx.workspaceTeam.update({ where: { workspaceId_id: { workspaceId, id } }, data: { isDeleted: false, deletedAt: null } });
+    await tx.auditLog.create({ data: { workspaceId, actorUserId: userId, action: 'WORKSPACE.TEAM.RESTORED', entityType: 'WorkspaceTeam', entityId: id } });
+    return team;
+  }
   await findTeam(ctx, id);
   if (input.action === 'edit') {
     const team = await tx.workspaceTeam.update({

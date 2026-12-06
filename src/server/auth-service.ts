@@ -318,6 +318,35 @@ export class AuthService {
     return { revoked: true };
   }
 
+  /** Signed-in password change: proves the current password, then signs out every other device. */
+  async changePassword(userId: string, currentPassword: string, newPassword: string, currentRefreshToken?: string) {
+    await this.ready();
+    const identity = this.store.state.authIdentities.find((item) => item.userId === userId && item.provider === 'LOCAL' && !item.isDeleted);
+    if (!identity) throw badRequest('PASSWORD_NOT_SET', 'This account signs in with Google and has no password to change.');
+    if (typeof currentPassword !== 'string' || !(await verifyHash(identity.passwordHash, currentPassword))) {
+      throw badRequest('CURRENT_PASSWORD_INVALID', 'Your current password is incorrect.');
+    }
+    if (currentPassword === newPassword) throw badRequest('PASSWORD_UNCHANGED', 'Choose a password you have not used here before.');
+    assertPasswordPolicy(newPassword);
+    identity.passwordHash = await hashSecret(newPassword);
+    const now = new Date();
+    let signedOut = 0;
+    for (const session of this.store.state.refreshSessions.filter((item) => item.userId === userId && !item.revokedAt)) {
+      const isCurrent = currentRefreshToken ? await verifyHash(session.tokenHash, currentRefreshToken).catch(() => false) : false;
+      if (isCurrent) continue;
+      session.revokedAt = now;
+      signedOut += 1;
+    }
+    new AuditService(this.store).write({
+      actorUserId: userId,
+      action: 'AUTH.PASSWORD_CHANGED',
+      entityType: 'User',
+      entityId: userId,
+      metadata: { signedOutSessions: signedOut },
+    });
+    return { changed: true, signedOutSessions: signedOut };
+  }
+
   async forgotPassword(emailInput: string) {
     await this.ready();
     const email = normalizeEmail(requireEmail(emailInput));
