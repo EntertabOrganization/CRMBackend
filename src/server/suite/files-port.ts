@@ -1,6 +1,6 @@
 import { AppError } from '../errors';
 import { requirePermission, type Principal, type Tx } from '../process-platform/context';
-import { LocalObjectStorage } from '../collab/files/object-storage';
+import { createObjectStorage } from '../collab/files/storage-config';
 
 /**
  * Narrow Files contract for the business suite. Binary/version truth stays in Files; callers get only
@@ -18,7 +18,7 @@ export async function cleanFile(tx: Tx, actor: Principal, fileId: string, permis
   return { file, version };
 }
 
-const storage = new LocalObjectStorage();
+const storage = createObjectStorage();
 export async function readCleanFile(tx: Tx, actor: Principal, fileId: string, maxBytes: number) {
   const { file, version } = await cleanFile(tx, actor, fileId);
   if (version!.sizeBytes > maxBytes) throw new AppError('VALIDATION_FAILED', 'File exceeds the import size quota.', 400, { fields: [{ field: 'fileId', reason: 'TOO_LARGE' }] });

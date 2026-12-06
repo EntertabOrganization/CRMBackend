@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { AppError,isAppError } from '../errors';
 import { evidence,lock,requirePermission,resolvePrincipal,type Principal,type Tx } from '../process-platform/context';
 import { parse,uuid,pageQuery } from '../process-platform/dto';
-import { checkRateLimit } from '../rate-limit';
+import { enforceRateLimit } from '../rate-limit';
 import { CommerceStoreService } from './store-service';
 import { commerceCatalogPort } from './catalog-port';
 import { commerceVersion,assertCommerceVersion,slug } from './dto';
@@ -45,7 +45,7 @@ export class CommercePublicationService {
   }
   async publicScope(tx: Tx,storeSlug: string) {
     parse(slug,storeSlug);
-    checkRateLimit(storeSlug,{ scope: 'commerce.public-products',limit: 2400,windowMs: 60000 });
+    await enforceRateLimit(storeSlug,{ scope: 'commerce.public-products',limit: 2400,windowMs: 60000 });
     const front = await tx.commerceStorefront.findUnique({ where: { slug: storeSlug } });
     if (!front || front.status!=='PUBLISHED' || !['WEB','HEADLESS'].includes(front.type)) throw new AppError('COMMERCE_STORE_NOT_FOUND','Storefront was not found.',404);
     const store = await tx.commerceStore.findFirst({ where: { workspaceId: front.workspaceId,id: front.storeId,status: 'ACTIVE' } });

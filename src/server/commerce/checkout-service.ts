@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { AppError, isAppError } from '../errors';
 import { lock, resolvePrincipal, type Tx } from '../process-platform/context';
 import { canonical, parse, uuid } from '../process-platform/dto';
-import { checkRateLimit } from '../rate-limit';
+import { enforceRateLimit } from '../rate-limit';
 import { InventoryReservationService } from '../inventory/reservation-service';
 import { CommerceCartService, cartToken, hashCartToken, publicCommerceEvent } from './cart-service';
 import { CommerceQuoteService } from './quote-service';
@@ -42,7 +42,7 @@ export class CommerceCheckoutService {
 
   async create(slug: string,raw: unknown,authorization: string|null = null) {
     const input = parse(z.strictObject({ cartToken,customerInfo,shippingInfo,payerType: z.enum(['PERSON','COMPANY']) }),raw);
-    checkRateLimit(hashCartToken(input.cartToken),{ scope: 'commerce.checkout-create',limit: 20,windowMs: 60000 });
+    await enforceRateLimit(hashCartToken(input.cartToken),{ scope: 'commerce.checkout-create',limit: 20,windowMs: 60000 });
     if (input.shippingInfo.region.split('-')[0]!==input.shippingInfo.country) throw new AppError('COMMERCE_CHECKOUT_INVALID','Address region must match country.',422);
     return this.db.$transaction(async tx => {
       const scope = await this.carts.publications.publicScope(tx,slug);
@@ -61,7 +61,7 @@ export class CommerceCheckoutService {
   }
 
   async quote(slug: string,id: string,token: string,raw: unknown) {
-    checkRateLimit(hashCartToken(token),{ scope: 'commerce.checkout-quote',limit: 30,windowMs: 60000 });
+    await enforceRateLimit(hashCartToken(token),{ scope: 'commerce.checkout-quote',limit: 30,windowMs: 60000 });
     return this.db.$transaction(async tx => {
       const scope = await this.carts.publications.publicScope(tx,slug);
       await lock(tx,scope.store.workspaceId,'commerce:configuration');
@@ -85,7 +85,7 @@ export class CommerceCheckoutService {
     const input = parse(z.strictObject({ quoteHash: z.string().regex(/^[a-f0-9]{64}$/),consents: z.array(consent).max(3).refine(v => new Set(v.map(c => c.kind)).size===v.length) }),raw);
     if (!key || key.length<8 || key.length>128) throw new AppError('INVALID_ARGUMENT','Idempotency-Key must contain 8 to 128 characters.',400);
     if (!['TERMS','PRIVACY'].every(kind => input.consents.some(c => c.kind===kind && c.accepted))) throw new AppError('COMMERCE_CHECKOUT_INVALID','Terms and privacy acceptance are required.',422);
-    checkRateLimit(hashCartToken(token),{ scope: 'commerce.place-order',limit: 30,windowMs: 60000 });
+    await enforceRateLimit(hashCartToken(token),{ scope: 'commerce.place-order',limit: 30,windowMs: 60000 });
     return this.db.$transaction(async tx => {
       const scope = await this.carts.publications.publicScope(tx,slug);
       await lock(tx,scope.store.workspaceId,'commerce:configuration'); await lock(tx,scope.store.workspaceId,'commerce:checkout:' + id);
@@ -151,7 +151,7 @@ export class CommerceCheckoutService {
   }
   async validateCoupon(slug: string,raw: unknown) {
     const input = parse(z.strictObject({ checkoutSessionToken: cartToken,code: z.string().trim().toUpperCase().min(3).max(80).regex(/^[A-Z0-9_-]+$/) }),raw);
-    checkRateLimit(hashCartToken(input.checkoutSessionToken),{ scope: 'commerce.coupon-probe',limit: 10,windowMs: 60000 });
+    await enforceRateLimit(hashCartToken(input.checkoutSessionToken),{ scope: 'commerce.coupon-probe',limit: 10,windowMs: 60000 });
     return this.db.$transaction(async tx => {
       const { store } = await this.carts.publications.publicScope(tx,slug);
       const row = await tx.commerceCheckoutSession.findFirst({ where: { workspaceId: store.workspaceId,storeId: store.id,tokenHash: hashCartToken(input.checkoutSessionToken),expiresAt: { gt: new Date() },status: { in: ['DRAFT','QUOTED'] } } });

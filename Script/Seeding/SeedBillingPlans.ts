@@ -10,7 +10,7 @@ const prisma = new PrismaClient();
 
 async function main() {
   await ensurePlans(prisma);
-  console.log('Plans ready: Basic $29/$290, Professional $50/$500, Advanced $100/$1000 (month/year).');
+  console.log('Monthly and yearly USD plans are ready.');
   const workspace = await prisma.workspace.findFirst({ where: { name: { equals: 'entertab', mode: 'insensitive' }, isDeleted: false } });
   if (!workspace) return console.log('No Entertab workspace found; plans only.');
   const owner = await prisma.user.findUnique({ where: { id: workspace.ownerUserId } });

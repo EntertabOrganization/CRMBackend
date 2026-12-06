@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { AppError,isAppError } from '../errors';
 import { canonical,uuid } from '../process-platform/dto';
 import { lock,type Tx } from '../process-platform/context';
-import { checkRateLimit } from '../rate-limit';
+import { enforceRateLimit } from '../rate-limit';
 import { PaymentProviderAuthority } from './payment-provider-authority';
 import type { ProviderCommerceEvent } from './payment-providers';
 
@@ -22,7 +22,7 @@ export class SharedPaymentCallbackService {
     if(providerCode!=='stripe'||headers.has('content-encoding')&&headers.get('content-encoding')!=='identity')throw denied();
     if(Buffer.byteLength(rawBody)>262144)throw new AppError('REQUEST_BODY_TOO_LARGE','Payment event exceeds its limit.',413);
     const id=headers.get('x-payment-connection-id');if(!id||!uuid.safeParse(id).success)throw denied();
-    checkRateLimit(id,{scope:'commerce.payment-callback',limit:1200,windowMs:60000});
+    await enforceRateLimit(id,{scope:'commerce.payment-callback',limit:1200,windowMs:60000});
     const proof=await this.providers.callback(this.db,id),event=proof.verify(headers,rawBody);
     const payloadHash=createHash('sha256').update(canonical(JSON.parse(rawBody))).digest('hex');
     return this.db.$transaction(async tx=>{

@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { AppError } from '../errors';
 import { parse, uuid } from '../process-platform/dto';
 import { evidence, lock, requirePermission, type Principal } from '../process-platform/context';
-import { checkRateLimit } from '../rate-limit';
+import { enforceRateLimit } from '../rate-limit';
 import { decrypt, inTx, listQuery, notFound, paged, sha256, systemEvent } from '../suite/kernel';
 import { marketingSender, recordProviderCall, resolveSecret } from '../suite/providers';
 import { eligibility, loadCampaign, type Channel } from './support';
@@ -147,7 +147,7 @@ export class MarketingDeliveryService {
   async webhook(provider: string, headers: Headers, rawBody: string) {
     const connectionId = headers.get('x-connection-id') ?? '';
     if (!uuid.safeParse(connectionId).success) throw new AppError('UNAUTHENTICATED', 'Provider event proof is invalid.', 401);
-    checkRateLimit(connectionId, { scope: 'marketing.provider-webhook', limit: 6000, windowMs: 60000 });
+    await enforceRateLimit(connectionId, { scope: 'marketing.provider-webhook', limit: 6000, windowMs: 60000 });
     const connection = await this.db.marketingProviderConnection.findUnique({ where: { id: connectionId } });
     if (!connection || connection.provider !== provider.toUpperCase() || !connection.webhookSecretRef) throw new AppError('UNAUTHENTICATED', 'Provider event proof is invalid.', 401);
     let secret: string; try { secret = resolveSecret(connection.webhookSecretRef); } catch { throw new AppError('UNAUTHENTICATED', 'Provider event proof is invalid.', 401); }

@@ -13,7 +13,7 @@ import { assertServiceIdentity } from '../billing/support';
 import { registerUsageCompletionCheck, UsageService } from '../billing/usage-service';
 import { retrieveKnowledge } from '../knowledge/index-service';
 import { CLASSIFICATIONS, scenarioEnabled, scopeKey, workspaceAiSettings } from './config-service';
-import { adapterFor, connectionSecret, ProviderFailure, type ChatMessage } from './providers';
+import { adapterFor, availableAiProviders, connectionSecret, ProviderFailure, type ChatMessage } from './providers';
 import { SCENARIOS, toolByCode, type Scenario } from './registry';
 
 const sha = (v: unknown) => createHash('sha256').update(typeof v === 'string' ? v : JSON.stringify(v)).digest('hex');
@@ -43,6 +43,7 @@ export async function eligibleCandidates(db: PrismaClient | Tx, workspaceId: str
       const needed = scenario.capability === 'chat' ? (scenario.output === 'JSON' ? 'json' : 'chat') : scenario.capability;
       if (!(model.capabilities as string[]).includes(needed)) continue;
       const provider = await db.aiProvider.findUniqueOrThrow({ where: { id: model.providerId } });
+      if (!provider.active || !availableAiProviders().includes(provider.code)) continue;
       out.push({ routeId: r.id, routeVersion: r.version, modelId: model.id, modelKey: model.modelKey, providerCode: provider.code, connectionId: conn.id, region: conn.region, costMode: conn.costResponsibility === 'WORKSPACE' ? 'BYOK' : 'PLATFORM',
         inputRate: model.inputRate, outputRate: model.outputRate, rateCurrency: model.rateCurrency, pricingVersion: model.catalogVersion, maxCost: r.maxCost });
     }

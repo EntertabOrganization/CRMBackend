@@ -4,7 +4,8 @@ import { badRequest } from '@/src/server/errors';
 import { readJson, requireUser } from '@/src/server/request';
 import { route } from '@/src/server/response';
 import { prisma } from '@/src/server/prisma-client';
-import { activateWorkspacePlan, PLAN_TIERS, type PlanCode } from '@/src/server/billing/plan-setup';
+import { activateWorkspacePlan } from '@/src/server/billing/plan-setup';
+import { getPlanTiers, type PlanCode } from '@/src/server/billing/plan-prices';
 
 export async function GET(request: NextRequest) {
   return route(async () => {
@@ -22,7 +23,7 @@ export async function POST(request: NextRequest) {
     const body = await readJson<{ name: string; planCode?: string; period?: string; paymentConfirmed?: boolean }>(request);
     const planCode = (body.planCode ?? 'basic').toLowerCase() as PlanCode;
     const period = body.period === 'YEARLY' ? 'YEARLY' : 'MONTHLY';
-    if (body.planCode && !PLAN_TIERS.some((tier) => tier.code === planCode)) throw badRequest('PLAN_INVALID', 'Choose Basic, Professional or Advanced.');
+    if (body.planCode && !getPlanTiers().some((tier) => tier.code === planCode)) throw badRequest('PLAN_INVALID', 'Choose Basic, Professional or Advanced.');
     const hasExisting = appContext.store.state.workspaceMemberships.some(
       (m) => m.userId === user.id && m.status === 'ACTIVE' && !m.isDeleted,
     );

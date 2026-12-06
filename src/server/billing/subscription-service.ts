@@ -6,6 +6,7 @@ import { requirePermission, type Principal } from '../process-platform/context';
 import { registerJob, registerSchedule } from '../platform/events-service';
 import { emitEvent, notFound, requirePlatform, type PlatformPrincipal } from '../platform/kernel';
 import { enforceRateLimit } from '../platform/governance-service';
+import { isManagedPlan } from './plan-prices';
 import { PlatformNotificationService } from '../platform/notifications-service';
 import { assertQuoteFresh, createQuote, issueInvoiceForQuote, registerInvoiceEffect, type QuoteLine } from './payment-service';
 import { grantCredits } from './usage-service';
@@ -45,9 +46,17 @@ async function sellableVersion(tx: Tx, versionId: string) {
   if (plan.status !== 'ACTIVE') throw new AppError('BUSINESS_RULE_VIOLATION', 'Plan is retired.', 422);
   return { version: v, plan };
 }
-async function effectivePrice(tx: Tx, priceId: string, versionId: string) {
-  const price = await tx.billingPrice.findFirst({ where: { id: priceId, planVersionId: versionId, effectiveAt: { lte: new Date() } } });
+async function effectivePrice(tx: Tx, priceId: string, versionId: string, managedPlan: boolean) {
+  const now = new Date();
+  const price = await tx.billingPrice.findFirst({ where: { id: priceId, planVersionId: versionId, effectiveAt: { lte: now } } });
   if (!price) throw new AppError('BUSINESS_RULE_VIOLATION', 'Price is not effective for this plan version.', 422);
+  if (managedPlan) {
+    const current = await tx.billingPrice.findFirst({
+      where: { planVersionId: versionId, period: price.period, currency: 'USD', effectiveAt: { lte: now } },
+      orderBy: [{ effectiveAt: 'desc' }, { createdAt: 'desc' }],
+    });
+    if (current?.id !== price.id) throw new AppError('PRICE_CHANGED', 'Refresh the plan catalog to get the current USD price.', 409);
+  }
   return price;
 }
 async function transitionSub(tx: Tx, sub: Prisma.BillingSubscriptionGetPayload<object>, to: string, data: Prisma.BillingSubscriptionUpdateInput, event: string | null, cause: string) {
@@ -268,8 +277,8 @@ export class BillingSubscriptionService {
         if (prior.toPlanVersionId !== input.planVersionId || prior.priceId !== input.priceId || prior.payerAccountId !== input.payerAccountId) throw new AppError('IDEMPOTENCY_CONFLICT', 'Idempotency key was used with a different request.', 409);
         return { quote: prior, invoice: await tx.billingInvoice.findUnique({ where: { quoteId: prior.id } }), subscription: await liveSubscription(tx, actor.workspaceId) };
       }
-      const { version } = await sellableVersion(tx, input.planVersionId);
-      const price = await effectivePrice(tx, input.priceId, version.id);
+      const { version, plan } = await sellableVersion(tx, input.planVersionId);
+      const price = await effectivePrice(tx, input.priceId, version.id, isManagedPlan(plan.code));
       const account = await tx.billingAccount.findFirst({ where: { id: input.payerAccountId, workspaceId: actor.workspaceId, status: 'ACTIVE' } }); if (!account) throw notFound('Billing account');
       if (account.billingCurrency !== price.currency) throw new AppError('BUSINESS_RULE_VIOLATION', 'Payer currency does not match the price currency.', 422);
       let live = await liveSubscription(tx, actor.workspaceId);
@@ -294,10 +303,11 @@ export class BillingSubscriptionService {
     requirePermission(actor, 'billing.invoice.readWorkspace');
     const sub = await this.db.billingSubscription.findFirst({ where: { workspaceId: actor.workspaceId }, orderBy: { createdAt: 'desc' } });
     if (!sub) return null;
-    const [version, scheduled, recovery] = await Promise.all([this.db.billingPlanVersion.findUnique({ where: { id: sub.planVersionId } }), this.db.billingSubscriptionChange.findFirst({ where: { subscriptionId: sub.id, status: { in: ['SCHEDULED', 'PAYMENT_PENDING'] } } }),
-      this.db.billingRecoveryCase.findFirst({ where: { subscriptionId: sub.id, status: 'OPEN' } })]);
+    const [version, scheduled, recovery, price] = await Promise.all([this.db.billingPlanVersion.findUnique({ where: { id: sub.planVersionId } }), this.db.billingSubscriptionChange.findFirst({ where: { subscriptionId: sub.id, status: { in: ['SCHEDULED', 'PAYMENT_PENDING'] } } }),
+      this.db.billingRecoveryCase.findFirst({ where: { subscriptionId: sub.id, status: 'OPEN' } }),
+      sub.priceId ? this.db.billingPrice.findUnique({ where: { id: sub.priceId }, select: { amount: true, currency: true, period: true } }) : null]);
     const plan = version ? await this.db.billingPlan.findUnique({ where: { id: version.planId } }) : null;
-    return { ...sub, plan: plan && { code: plan.code, name: plan.name, version: version?.version }, scheduledChange: scheduled, recoveryCase: recovery };
+    return { ...sub, plan: plan && { code: plan.code, name: plan.name, version: version?.version }, price, scheduledChange: scheduled, recoveryCase: recovery };
   }
   async history(actor: Principal) {
     requirePermission(actor, 'billing.invoice.readWorkspace');
@@ -395,10 +405,11 @@ export class BillingSubscriptionService {
       const sub = await this.load(tx, actor, id);
       if (sub.status !== 'ACTIVE' || !sub.priceId || !sub.billingAccountId || !sub.currentPeriodEnd) throw new AppError('INVALID_STATE_TRANSITION', 'Only an active paid subscription can change plans.', 409);
       if (sub.planVersionId === input.targetPlanVersionId) throw new AppError('BUSINESS_RULE_VIOLATION', 'Subscription is already on this plan version.', 422);
-      const { version } = await sellableVersion(tx, input.targetPlanVersionId);
+      const { version, plan } = await sellableVersion(tx, input.targetPlanVersionId);
       const current = await tx.billingPrice.findUniqueOrThrow({ where: { id: sub.priceId } });
-      const target = input.targetPriceId ? await effectivePrice(tx, input.targetPriceId, version.id)
-        : await tx.billingPrice.findFirst({ where: { planVersionId: version.id, currency: current.currency, period: current.period, effectiveAt: { lte: new Date() } }, orderBy: { effectiveAt: 'desc' } });
+      const managed = isManagedPlan(plan.code);
+      const target = input.targetPriceId ? await effectivePrice(tx, input.targetPriceId, version.id, managed)
+        : await tx.billingPrice.findFirst({ where: { planVersionId: version.id, currency: managed ? 'USD' : current.currency, period: current.period, effectiveAt: { lte: new Date() } }, orderBy: [{ effectiveAt: 'desc' }, { createdAt: 'desc' }] });
       if (!target || target.currency !== current.currency) throw new AppError('BUSINESS_RULE_VIOLATION', 'Target plan has no price in the subscription currency (FX conversion requires an explicit snapshot).', 422);
       const { check, findings } = await this.compatibility(tx, sub, version.id);
       const downgrade = target.amount.lt(current.amount) || findings.length > 0;

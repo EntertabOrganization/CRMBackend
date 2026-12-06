@@ -125,6 +125,15 @@ describe('Public routes', () => {
     expect(res.data).toMatchObject({ status: 'ready', database: 'available' });
     expect(res.data.appliedMigrations).toBeGreaterThan(0);
   });
+
+  it('GET /api/v1/public/app-config exposes only the public Google client ID and three plan prices', async () => {
+    const res = await api('GET', '/api/v1/public/app-config');
+    expectOk(res);
+    expect(Object.keys(res.data).sort()).toEqual(['googleClientId', 'plans']);
+    expect(res.data.plans).toEqual(['basic', 'professional', 'advanced'].map(code => ({
+      code, name: expect.any(String), monthly: expect.any(Number), yearly: expect.any(Number),
+    })));
+  });
 });
 
 describe('Auth', () => {
@@ -1909,6 +1918,7 @@ describe('Cross-cutting behaviour', () => {
     'GET /swagger',
     'GET /api/docs',
     'GET /api/v1/health/ready',
+    'GET /api/v1/public/app-config',
     'GET /api/v1/health/live',
     'POST /api/v1/auth/signup',
     'POST /api/v1/auth/signin',

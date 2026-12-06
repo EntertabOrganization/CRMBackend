@@ -18,13 +18,28 @@ import type { InMemoryStore } from './store';
 import { optionalBirthDate, optionalPhone, requireEmail, requireText } from './validation';
 import { WorkspaceService } from './workspace-service';
 import { UserService } from './user-service';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { z } from 'zod';
 
 type AuthResult = SessionContext & {
   accessToken: string;
   refreshToken: string;
 };
+
+function protectRefreshToken(token: string, secret: string) {
+  return createHmac('sha256', secret).update('refresh-token-v1:').update(token).digest('base64url');
+}
+
+async function hashRefreshToken(token: string) {
+  const secret = process.env.JWT_REFRESH_SECRET;
+  return secret ? 'v1:' + await hashSecret(protectRefreshToken(token, secret)) : hashSecret(token);
+}
+
+async function verifyRefreshToken(hash: string, token: string) {
+  if (!hash.startsWith('v1:')) return verifyHash(hash, token);
+  const secret = process.env.JWT_REFRESH_SECRET;
+  return !!secret && verifyHash(hash.slice(3), protectRefreshToken(token, secret));
+}
 
 export type SessionClientInfo = {
   ipAddress?: string | null;
@@ -470,7 +485,7 @@ export class AuthService {
     this.store.state.refreshSessions.push({
       id: this.store.id(),
       userId: user.id,
-      tokenHash: await hashSecret(refreshToken),
+      tokenHash: await hashRefreshToken(refreshToken),
       expiresAt: addDays(now, 30),
       revokedAt: null,
       ipAddress: client?.ipAddress ?? null,
@@ -503,7 +518,7 @@ export class AuthService {
 
   private async findValidSession(refreshToken: string, now: Date) {
     for (const session of this.store.state.refreshSessions) {
-      if (!session.isDeleted && !session.revokedAt && session.expiresAt > now && (await verifyHash(session.tokenHash, refreshToken))) {
+      if (!session.isDeleted && !session.revokedAt && session.expiresAt > now && (await verifyRefreshToken(session.tokenHash, refreshToken))) {
         return session;
       }
     }

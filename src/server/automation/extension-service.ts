@@ -1,7 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import type { User } from '../domain';
 import { AppError, badRequest, conflict, unauthorized } from '../errors';
-import { checkRateLimit } from '../rate-limit';
+import { enforceRateLimit } from '../rate-limit';
 import { PERMISSION_CATALOG } from '../permissions';
 import type { ActionContext, ActionDescriptor, ActionServices, NetworkCall } from './actions';
 import { ActionError, buildWebhookCall } from './actions';
@@ -422,14 +422,14 @@ export class ExtensionService {
    * The workspace, the installation and the caller's identity all come from the credential - never from the request. The
    * payload is validated against the trigger's typed schema and only becomes read-only context for Rule evaluation.
    */
-  invokeCustomTrigger(credentialHeader: string | null, triggerCodeRaw: string, body: Json) {
+  async invokeCustomTrigger(credentialHeader: string | null, triggerCodeRaw: string, body: Json) {
     const secret = credentialHeader?.trim() ?? '';
     const [credentialId] = secret.split('.');
     const credential = credentialId ? this.state.automationCredentials.find((item) => item.id === credentialId) : undefined;
     const expected = credential ? Buffer.from(credential.secretHash) : Buffer.alloc(0);
     const provided = Buffer.from(sha256(secret));
     if (!credential || !credential.isActive || expected.length !== provided.length || !timingSafeEqual(expected, provided)) throw unauthorized('Invalid integration credential.');
-    checkRateLimit(credential.id, { scope: 'automation.custom-trigger', limit: 300, windowMs: 60_000 });
+    await enforceRateLimit(credential.id, { scope: 'automation.custom-trigger', limit: 300, windowMs: 60_000 });
     const workspaceId = credential.workspaceId;
     return this.support.store.atomicSync(() => {
       const code = triggerCodeRaw.replace(/^ext\./, '');

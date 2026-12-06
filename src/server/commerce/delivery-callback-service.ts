@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { AppError,isAppError } from '../errors';
 import { canonical,parse,uuid } from '../process-platform/dto';
 import { lock,resolvePrincipal } from '../process-platform/context';
-import { checkRateLimit } from '../rate-limit';
+import { enforceRateLimit } from '../rate-limit';
 import { EnvironmentSecretPort } from '../integration-connections';
 import type { SecretPort } from '../ports';
 import { CommerceShipmentService } from './shipment-service';
@@ -37,7 +37,7 @@ export class CommerceDeliveryCallbackService {
   async receive(providerCode: string,headers: Headers,rawBody: string) {
     const adapter = this.adapters.get(providerCode);
     if (!adapter) throw denied();
-    checkRateLimit(providerCode,{ scope: 'commerce.delivery-callback',limit: 1200,windowMs: 60000 });
+    await enforceRateLimit(providerCode,{ scope: 'commerce.delivery-callback',limit: 1200,windowMs: 60000 });
     if (Buffer.byteLength(rawBody)>262144) throw new AppError('REQUEST_BODY_TOO_LARGE','Delivery event exceeds its limit.',413);
     if (headers.has('content-encoding') && headers.get('content-encoding')!=='identity') throw denied();
     const connectionId = headers.get('x-delivery-connection-id');

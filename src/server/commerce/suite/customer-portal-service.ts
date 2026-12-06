@@ -4,7 +4,7 @@ import { AppError } from '../../errors';
 import { parse, pageQuery, uuid } from '../../process-platform/dto';
 import { evidence, lock, resolvePrincipal, type Principal, type Tx } from '../../process-platform/context';
 import { hashSecret, verifyHash } from '../../security';
-import { checkRateLimit } from '../../rate-limit';
+import { enforceRateLimit } from '../../rate-limit';
 import { CommercePublicationService } from '../publication-service';
 import { CommerceStoreService } from '../store-service';
 import { encrypt, newToken, sha256, systemEvent } from '../../suite/kernel';
@@ -44,7 +44,7 @@ export class CommerceCustomerPortalService {
 
   async register(slug: string, raw: unknown, client: string) {
     const input = parse(z.strictObject({ email, password }), raw);
-    checkRateLimit(slug + ':' + client, { scope: 'commerce.customer-register', limit: 10, windowMs: 3600000 });
+    await enforceRateLimit(slug + ':' + client, { scope: 'commerce.customer-register', limit: 10, windowMs: 3600000 });
     const passwordHash = await hashSecret(input.password);
     return this.db.$transaction(async tx => {
       const store = await this.portalStore(tx, slug);
@@ -80,8 +80,8 @@ export class CommerceCustomerPortalService {
 
   async login(slug: string, raw: unknown, client: string) {
     const input = parse(z.strictObject({ email, password: z.string().min(1).max(128) }), raw);
-    checkRateLimit(slug + ':' + client, { scope: 'commerce.customer-login', limit: 20, windowMs: 900000 });
-    checkRateLimit(slug + ':' + input.email, { scope: 'commerce.customer-login-account', limit: 10, windowMs: 900000 });
+    await enforceRateLimit(slug + ':' + client, { scope: 'commerce.customer-login', limit: 20, windowMs: 900000 });
+    await enforceRateLimit(slug + ':' + input.email, { scope: 'commerce.customer-login-account', limit: 10, windowMs: 900000 });
     return this.db.$transaction(async tx => {
       const store = await this.portalStore(tx, slug);
       const identity = await tx.commerceCustomerIdentity.findUnique({ where: { workspaceId_emailNormalized: { workspaceId: store.workspaceId, emailNormalized: input.email } } });
@@ -105,7 +105,7 @@ export class CommerceCustomerPortalService {
 
   async recover(slug: string, raw: unknown, client: string) {
     const input = parse(z.strictObject({ email }), raw);
-    checkRateLimit(slug + ':' + client, { scope: 'commerce.customer-recover', limit: 5, windowMs: 3600000 });
+    await enforceRateLimit(slug + ':' + client, { scope: 'commerce.customer-recover', limit: 5, windowMs: 3600000 });
     return this.db.$transaction(async tx => {
       const store = await this.portalStore(tx, slug);
       const identity = await tx.commerceCustomerIdentity.findUnique({ where: { workspaceId_emailNormalized: { workspaceId: store.workspaceId, emailNormalized: input.email } } });
@@ -210,7 +210,7 @@ export class CommerceCustomerPortalService {
   /** POST /public/order-access/exchange: one-time link → short-lived order-scoped session. */
   async exchange(raw: unknown, client: string) {
     const input = parse(z.strictObject({ token: z.string().min(20).max(200) }), raw);
-    checkRateLimit(client, { scope: 'commerce.order-access', limit: 30, windowMs: 600000 });
+    await enforceRateLimit(client, { scope: 'commerce.order-access', limit: 30, windowMs: 600000 });
     return this.db.$transaction(async tx => {
       const row = await tx.commerceCustomerToken.findUnique({ where: { tokenHash: sha256(input.token) } });
       if (!row || row.purpose !== 'GUEST_ORDER_LINK' || !row.orderId) throw new AppError('NOT_FOUND', 'Order link is invalid.', 404);

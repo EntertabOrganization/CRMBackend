@@ -8,7 +8,7 @@ import { fail, ok, route, runStateUnit } from '@/src/server/response';
 export async function POST(request: NextRequest) {
   let body: { token?: string; email?: string; code?: string };
   try {
-    rateLimitRequest(request, authRateLimitPolicies.verifyEmail);
+    await rateLimitRequest(request, authRateLimitPolicies.verifyEmail);
     body = await readJson(request);
   } catch (error) {
     return fail(error);

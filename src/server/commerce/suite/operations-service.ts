@@ -4,7 +4,7 @@ import { AppError } from '../../errors';
 import { decimal, parse, uuid } from '../../process-platform/dto';
 import { evidence, lock, requirePermission, resolvePrincipal, type Principal } from '../../process-platform/context';
 import { exact } from '../../inventory/decimal';
-import { checkRateLimit } from '../../rate-limit';
+import { enforceRateLimit } from '../../rate-limit';
 import { CommerceOrderService } from '../order-service';
 import { CommerceShipmentService } from '../shipment-service';
 import { CommerceReturnService } from '../return-service';
@@ -125,7 +125,7 @@ export class CommerceOperationsService {
   /** Server-side delivery options from configured services/rates; client totals are never trusted. */
   async deliveryQuote(cartToken: string, raw: unknown, client: string) {
     const input = parse(z.strictObject({ region: z.string().regex(/^[A-Z]{2}(?:-[A-Z0-9]{1,10})?$/) }), raw);
-    checkRateLimit(client, { scope: 'commerce.delivery-quote', limit: 60, windowMs: 60000 });
+    await enforceRateLimit(client, { scope: 'commerce.delivery-quote', limit: 60, windowMs: 60000 });
     return this.db.$transaction(async tx => {
       const { cart, store } = await this.publicCart(tx, cartToken);
       const projection = await this.carts.projection(tx, store, cart);

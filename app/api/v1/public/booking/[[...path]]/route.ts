@@ -7,7 +7,7 @@ import { fail } from '@/src/server/response';
 const handlers = collabRouteHandlers('public/booking', () => appContext.collab.router);
 export async function GET(request: NextRequest, context: Parameters<typeof handlers.GET>[1]) {
   try {
-    rateLimitRequest(request, { scope: 'booking.public.read', limit: 60, windowMs: 60_000 });
+    await rateLimitRequest(request, { scope: 'booking.public.read', limit: 60, windowMs: 60_000 });
     return await handlers.GET(request, context);
   } catch (error) {
     return fail(error instanceof AppError && error.code === 'RATE_LIMITED'
@@ -16,7 +16,7 @@ export async function GET(request: NextRequest, context: Parameters<typeof handl
 }
 export async function POST(request: NextRequest, context: Parameters<typeof handlers.POST>[1]) {
   try {
-    rateLimitRequest(request, { scope: 'booking.public.write', limit: 10, windowMs: 60_000 });
+    await rateLimitRequest(request, { scope: 'booking.public.write', limit: 10, windowMs: 60_000 });
     return await handlers.POST(request, context);
   } catch (error) {
     return fail(error instanceof AppError && error.code === 'RATE_LIMITED'

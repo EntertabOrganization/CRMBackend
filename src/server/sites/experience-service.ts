@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { AppError, isAppError } from '../errors';
 import { parse, uuid } from '../process-platform/dto';
 import { evidence, lock, requirePermission, type Principal, type Tx } from '../process-platform/context';
-import { checkRateLimit } from '../rate-limit';
+import { enforceRateLimit } from '../rate-limit';
 import { hydrateState } from '../persistence';
 import { allocate, assertAllocation, assertNoExecutable, inTx, notFound, safeUrl, sha256, systemEvent } from '../suite/kernel';
 import { aiGateway } from '../suite/providers';
@@ -141,7 +141,7 @@ export class SitesExperienceService {
   }
   async recordPerformance(raw: unknown, client: string) {
     const input = parse(z.strictObject({ siteId: uuid, pageId: uuid, releaseId: uuid, lcp: z.number().min(0).max(120000).optional(), cls: z.number().min(0).max(10).optional(), ttfb: z.number().min(0).max(120000).optional() }), raw);
-    checkRateLimit(client, { scope: 'sites.perf', limit: 60, windowMs: 60000 });
+    await enforceRateLimit(client, { scope: 'sites.perf', limit: 60, windowMs: 60000 });
     return this.db.$transaction(async tx => {
       const site = await tx.site.findUnique({ where: { id: input.siteId } });
       if (!site || site.activeReleaseId !== input.releaseId) throw notFound('Site');
@@ -241,7 +241,7 @@ export class SitesExperienceService {
   /** Public consent capture: pseudonymous visitor key, policy version, categories; independent of CRM marketing consent. */
   async consent(siteId: string, raw: unknown, client: string) {
     const input = parse(z.strictObject({ visitorKey: z.string().regex(/^[A-Za-z0-9_-]{16,64}$/), acceptedCategories: z.array(z.enum(CATEGORIES)).max(4), policyVersion: z.number().int().positive(), referralCode: z.string().min(8).max(64).optional() }), raw);
-    checkRateLimit(client, { scope: 'sites.consent', limit: 60, windowMs: 60000 });
+    await enforceRateLimit(client, { scope: 'sites.consent', limit: 60, windowMs: 60000 });
     return this.db.$transaction(async tx => {
       const site = await tx.site.findUnique({ where: { id: parse(uuid, siteId) } });
       const policy = site && await tx.siteCookiePolicy.findUnique({ where: { siteId: site.id } });
@@ -340,7 +340,7 @@ export class SitesExperienceService {
   /** Public: stable deterministic arm per visitor; without analytics consent nothing is persisted (no tracking cookie). */
   async experimentEvent(siteId: string, raw: unknown, client: string) {
     const input = parse(z.strictObject({ experimentId: uuid, visitorKey: z.string().regex(/^[A-Za-z0-9_-]{16,64}$/), eventType: z.string().regex(/^[a-z][a-z0-9_.]{1,60}$/), consent: z.enum(['GRANTED', 'DENIED']), preview: z.boolean().default(false) }), raw);
-    checkRateLimit(client, { scope: 'sites.experiment-event', limit: 120, windowMs: 60000 });
+    await enforceRateLimit(client, { scope: 'sites.experiment-event', limit: 120, windowMs: 60000 });
     return this.db.$transaction(async tx => {
       const row = await tx.siteExperiment.findFirst({ where: { id: input.experimentId, siteId: parse(uuid, siteId), status: 'RUNNING' } });
       if (!row) throw notFound('Experiment');

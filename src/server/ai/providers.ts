@@ -98,7 +98,6 @@ function openAiCompatible(code: string, base: (endpoint: string | null, model: s
     async reconcile() { return 'UNKNOWN'; },
   };
 }
-const AZURE_ENDPOINT = /^https:\/\/[a-z0-9-]{2,64}\.openai\.azure\.com$/;
 const ADAPTERS: Record<string, AiModelAdapter> = {
   OPENAI: { ...openAiCompatible('OPENAI', () => 'https://api.openai.com/v1/chat/completions', s => ({ authorization: 'Bearer ' + s })),
     async embed(secret, _endpoint, model, input) {
@@ -121,41 +120,8 @@ const ADAPTERS: Record<string, AiModelAdapter> = {
       const b64 = body.data?.[0]?.b64_json; if (!b64) throw new ProviderFailure('PERMANENT', 'IMAGE_EMPTY', 'Provider returned no image.');
       return { requestId: String(body.created ?? ''), bytes: Buffer.from(String(b64), 'base64'), mimeType: 'image/png' };
     } },
-  AZURE_OPENAI: openAiCompatible('AZURE_OPENAI', (endpoint, model) => {
-    if (!endpoint || !AZURE_ENDPOINT.test(endpoint)) throw new ProviderFailure('PERMANENT', 'ENDPOINT_NOT_ALLOWED', 'Azure endpoint must be https://<resource>.openai.azure.com.');
-    return `${endpoint}/openai/deployments/${encodeURIComponent(model)}/chat/completions?api-version=${process.env.AZURE_OPENAI_API_VERSION ?? '2024-10-21'}`;
-  }, s => ({ 'api-key': s })),
   OPENROUTER: openAiCompatible('OPENROUTER', () => 'https://openrouter.ai/api/v1/chat/completions', s => ({ authorization: 'Bearer ' + s })),
-  ANTHROPIC: {
-    code: 'ANTHROPIC',
-    async validateConnection(secret) {
-      try { await call('https://api.anthropic.com/v1/models', { headers: { 'x-api-key': secret, 'anthropic-version': '2023-06-01' } }); return { ok: true, detail: 'Credentials accepted.' }; }
-      catch (e) { return { ok: false, detail: e instanceof ProviderFailure ? e.code : 'VERIFY_FAILED' }; }
-    },
-    async infer(secret, _e, req) {
-      const body = await call('https://api.anthropic.com/v1/messages', { method: 'POST', headers: { 'x-api-key': secret, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
-        body: JSON.stringify({ model: req.model, max_tokens: req.maxTokens, system: req.system, messages: req.messages }) });
-      return { requestId: String(body.id ?? ''), text: (body.content ?? []).filter((c: { type: string }) => c.type === 'text').map((c: { text: string }) => c.text).join(''), finishReason: String(body.stop_reason ?? ''),
-        usage: { inputTokens: num(body.usage?.input_tokens) + num(body.usage?.cache_read_input_tokens), outputTokens: num(body.usage?.output_tokens), cachedTokens: num(body.usage?.cache_read_input_tokens) } };
-    },
-    async reconcile() { return 'UNKNOWN'; },
-  },
-  GOOGLE_GEMINI: {
-    code: 'GOOGLE_GEMINI',
-    async validateConnection(secret) {
-      try { await call('https://generativelanguage.googleapis.com/v1beta/models', { headers: { 'x-goog-api-key': secret } }); return { ok: true, detail: 'Credentials accepted.' }; }
-      catch (e) { return { ok: false, detail: e instanceof ProviderFailure ? e.code : 'VERIFY_FAILED' }; }
-    },
-    async infer(secret, _e, req) {
-      const body = await call(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(req.model)}:generateContent`, { method: 'POST', headers: { 'x-goog-api-key': secret, 'content-type': 'application/json' },
-        body: JSON.stringify({ systemInstruction: { parts: [{ text: req.system }] }, contents: req.messages.map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] })),
-          generationConfig: { maxOutputTokens: req.maxTokens, ...(req.json ? { responseMimeType: 'application/json' } : {}) } }) });
-      const parts = body.candidates?.[0]?.content?.parts ?? [];
-      return { requestId: String(body.responseId ?? ''), text: parts.map((p: { text?: string }) => p.text ?? '').join(''), finishReason: String(body.candidates?.[0]?.finishReason ?? ''),
-        usage: { inputTokens: num(body.usageMetadata?.promptTokenCount), outputTokens: num(body.usageMetadata?.candidatesTokenCount), cachedTokens: num(body.usageMetadata?.cachedContentTokenCount) } };
-    },
-    async reconcile() { return 'UNKNOWN'; },
-  },
+
 };
 /**
  * Deterministic sandbox (non-production only, AI_SANDBOX_ENABLED=true) exposing transient/permanent/timeout/injection scenarios
@@ -180,13 +146,21 @@ const sandbox: AiModelAdapter = {
 let overrides: Record<string, AiModelAdapter> = {};
 /** Test seam for sandbox adapters with deterministic scenarios (never used in production). */
 export function setAiAdapters(next: Record<string, AiModelAdapter>) { overrides = next; }
+export function availableAiProviders() {
+  const productionProviders = ['OPENAI', 'OPENROUTER'];
+  if (process.env.NODE_ENV !== 'production' && process.env.AI_SANDBOX_ENABLED === 'true') {
+    productionProviders.push('SANDBOX');
+  }
+  return productionProviders;
+}
+
 export function adapterFor(code: string): AiModelAdapter {
   if (overrides[code]) return overrides[code];
   if (code === 'SANDBOX') {
     if (process.env.NODE_ENV === 'production' || process.env.AI_SANDBOX_ENABLED !== 'true') throw new AppError('DEPENDENCY_UNAVAILABLE', 'AI sandbox is disabled.', 503);
     return sandbox;
   }
-  const adapter = ADAPTERS[code];
+  const adapter = availableAiProviders().includes(code) ? ADAPTERS[code] : undefined;
   if (!adapter) throw new AppError('DEPENDENCY_UNAVAILABLE', `No adapter for provider ${code}.`, 503);
   return adapter;
 }

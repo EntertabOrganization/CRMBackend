@@ -6,7 +6,7 @@ import { route } from '@/src/server/response';
 
 export async function POST(request: NextRequest) {
   return route(async () => {
-    rateLimitRequest(request, authRateLimitPolicies.logoutAll);
+    await rateLimitRequest(request, authRateLimitPolicies.logoutAll);
     const user = await requireUser(request, appContext.store);
     return appContext.auth.logoutAll(user.id);
   });

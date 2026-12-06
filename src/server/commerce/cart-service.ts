@@ -6,7 +6,7 @@ import { lock, type Tx } from '../process-platform/context';
 import { canonical, decimal, parse, uuid } from '../process-platform/dto';
 import { calculateRow, fromScaled, toScaled } from '../catalog/money';
 import { exact } from '../inventory/decimal';
-import { checkRateLimit } from '../rate-limit';
+import { enforceRateLimit } from '../rate-limit';
 import { sanitizeAuditPayload } from '../sanitize';
 import { commerceCatalogPort } from './catalog-port';
 import { CommercePublicationService } from './publication-service';
@@ -88,7 +88,7 @@ export class CommerceCartService {
 
   async create(storeSlug: string, raw: unknown, client: string) {
     parse(z.strictObject({}),raw);
-    checkRateLimit(storeSlug + ':' + client,{ scope: 'commerce.cart-create',limit: 20,windowMs: 60000 });
+    await enforceRateLimit(storeSlug + ':' + client,{ scope: 'commerce.cart-create',limit: 20,windowMs: 60000 });
     return this.db.$transaction(async tx => {
       const scope = await this.publications.publicScope(tx,storeSlug);
       await lock(tx,scope.store.workspaceId,'commerce:configuration');
@@ -110,7 +110,7 @@ export class CommerceCartService {
   async mutate(storeSlug: string, token: string, raw: unknown, action: 'ADD'|'UPDATE'|'DELETE', itemId?: string) {
     const input = action==='ADD' ? parse(cartAddInput,raw) : action==='UPDATE' ? parse(z.strictObject({ quantity: cartQuantity,expectedVersion: commerceVersion }),raw) : parse(z.strictObject({}),raw);
     if (itemId) parse(uuid,itemId);
-    checkRateLimit(hashCartToken(token),{ scope: 'commerce.cart-write',limit: 120,windowMs: 60000 });
+    await enforceRateLimit(hashCartToken(token),{ scope: 'commerce.cart-write',limit: 120,windowMs: 60000 });
     return this.db.$transaction(async tx => {
       const scope = await this.publications.publicScope(tx,storeSlug);
       await lock(tx,scope.store.workspaceId,'commerce:configuration');

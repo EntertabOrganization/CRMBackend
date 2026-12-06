@@ -35,6 +35,14 @@ async function serve(name, args, env) {
 }
 
 async function start() {
+  const env = { ...process.env, APP_ENV: process.env.APP_ENV || 'production', PORT: process.env.PORT || '3001' };
+  for (const key of ['JWT_ACCESS_SECRET', 'JWT_REFRESH_SECRET']) {
+    if (Buffer.byteLength(env[key] ?? '') < 32 || env[key].startsWith('replace-with-')) {
+      throw new Error(`Set ${key} to a random secret of at least 32 bytes.`);
+    }
+  }
+  if (env.JWT_ACCESS_SECRET === env.JWT_REFRESH_SECRET) throw new Error('Use different JWT access and refresh secrets.');
+
   if (process.env.CRM_RUN_MIGRATIONS === 'true') {
     if (!process.env.DATABASE_URL) throw new Error('Set DATABASE_URL before enabling startup migrations.');
     const status = await run([require.resolve('prisma/build/index.js'), 'migrate', 'deploy']);
@@ -42,7 +50,10 @@ async function start() {
     if (status !== 0) throw new Error(`Prisma migrations failed (${status}).`);
   }
 
-  const env = { ...process.env, PORT: process.env.PORT || '3001' };
+  if (stopping) return;
+  const status = await run(['--import', 'tsx', 'Script/Seeding/SyncBillingPrices.ts'], env);
+  if (stopping) return;
+  if (status !== 0) throw new Error('Billing price synchronization failed.');
   await Promise.all([
     serve('CRM API', [require.resolve('next/dist/bin/next'), 'start', '--hostname', '0.0.0.0'], env),
     serve('CRM worker', ['--import', 'tsx', 'src/server/process-platform/workers.ts'], env),

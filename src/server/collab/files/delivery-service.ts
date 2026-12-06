@@ -18,7 +18,7 @@ export class FileDeliveryService {
   private get state() { return this.support.state; }
   private unavailable(): never { throw new AppError('FILE_DELIVERY_UNAVAILABLE', 'This delivery path is unavailable.', 410); }
   private signature(id: string, nonce: string) {
-    const secret = process.env.FILE_DELIVERY_SECRET;
+    const secret = process.env.FILE_DELIVERY_SECRET || process.env.JWT_ACCESS_SECRET;
     if (!secret || Buffer.byteLength(secret) < 32) throw new AppError('FILE_DELIVERY_UNCONFIGURED', 'Configure a shared File delivery signing secret.', 503);
     return createHmac('sha256', secret).update(`file-delivery-v1:${id}:${nonce}`).digest('base64url');
   }

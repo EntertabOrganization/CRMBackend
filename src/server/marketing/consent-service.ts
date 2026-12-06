@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { AppError } from '../errors';
 import { parse, uuid } from '../process-platform/dto';
 import { evidence, requirePermission, type Principal, type Tx } from '../process-platform/context';
-import { checkRateLimit } from '../rate-limit';
+import { enforceRateLimit } from '../rate-limit';
 import { entitled, inTx, listQuery, newToken, paged, sha256, systemEvent } from '../suite/kernel';
 import { channel, destinationOf, eligibility } from './support';
 
@@ -104,7 +104,7 @@ export class MarketingConsentService {
   /** One-click unsubscribe; works without CRM access. Token is single-scope, hashed and rate limited. */
   async unsubscribe(raw: unknown, client: string) {
     const input = parse(z.strictObject({ token: z.string().min(20).max(200) }), raw);
-    checkRateLimit(client, { scope: 'marketing.unsubscribe', limit: 30, windowMs: 600000 });
+    await enforceRateLimit(client, { scope: 'marketing.unsubscribe', limit: 30, windowMs: 600000 });
     return this.db.$transaction(async tx => {
       const row = await tx.marketingOptoutToken.findUnique({ where: { tokenHash: sha256(input.token) } });
       if (!row) throw new AppError('NOT_FOUND', 'Unsubscribe link is invalid.', 404);

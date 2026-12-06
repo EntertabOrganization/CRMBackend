@@ -6,7 +6,7 @@ import { canonical,parse } from '../process-platform/dto';
 import { evidence,lock,resolvePrincipal,type Principal,type Tx } from '../process-platform/context';
 import { assertNoSecrets } from './graph-validator';
 import type { WorkflowRuntime } from './runtime';
-import { checkRateLimit,processRateLimitPolicies } from '../rate-limit';
+import { enforceRateLimit,processRateLimitPolicies } from '../rate-limit';
 
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 const proofInput = z.strictObject({ nonce: z.string().regex(/^[A-Za-z0-9_-]{43}$/),payload: z.record(z.string(),z.json()) });
@@ -42,9 +42,9 @@ export class WorkflowCallbackService {
     return { url: new URL('/api/v1/workflows/callbacks/' + credential.token,origin).toString(),nonce: credential.nonce,expiresAt: expiresAt.toISOString() };
   }
   async receive(token: string,raw: unknown,signature: string | null) {
-    checkRateLimit('public',processRateLimitPolicies.callbackGlobal);
+    await enforceRateLimit('public',processRateLimitPolicies.callbackGlobal);
     if (!token || token.length>1500 || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/.test(token)) throw denied();
-    checkRateLimit(digest(token),processRateLimitPolicies.callback);
+    await enforceRateLimit(digest(token),processRateLimitPolicies.callback);
     const [body,tokenSignature] = token.split('.');
     const expected = createHmac('sha256',this.key()).update('workflow.callback.token:' + body).digest('base64url');
     if (!equal(tokenSignature,expected)) throw denied();

@@ -85,7 +85,7 @@ export function sha256(value: string) { return createHash('sha256').update(value
 export function requestHash(input: unknown) { return sha256(canonical(input)); }
 
 function keyMaterial(name: string) {
-  const configured = process.env.SUITE_DATA_KEY;
+  const configured = process.env.SUITE_DATA_KEY || process.env.JWT_ACCESS_SECRET;
   if (!configured && process.env.NODE_ENV === 'production') throw new AppError('DEPENDENCY_UNAVAILABLE', 'Data protection key is not configured.', 503);
   return createHash('sha256').update(name + ':' + (configured ?? process.env.JWT_ACCESS_SECRET ?? 'local-suite-development-key')).digest();
 }

@@ -127,12 +127,20 @@ const baseDocument = {
     '/health/ready': {
       get: {
         tags: ['Health'],
-        summary: 'Check database and migration readiness.',
+        summary: 'Check PostgreSQL, migrations, and any configured Redis and S3 services.',
         security: [],
         responses: {
           '200': { description: 'The backend is ready to serve requests.' },
-          '503': { description: 'The database is unavailable or migrations are incomplete.' },
+          '503': { description: 'A configured dependency is unavailable or migrations are incomplete.' },
         },
+      },
+    },
+    '/public/app-config': {
+      get: {
+        tags: ['Public'],
+        summary: 'Get the public Google sign-in client ID and monthly and annual USD subscription prices.',
+        security: [],
+        responses: { '200': { description: 'Public frontend configuration.' } },
       },
     },
     '/auth/signup': authPost('Sign up with email and password.', 'SignupInput'),

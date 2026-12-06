@@ -1,7 +1,7 @@
 import type { PrismaClient } from '@prisma/client';
 import { z } from 'zod';
 import { AppError } from '../errors';
-import { checkRateLimit } from '../rate-limit';
+import { enforceRateLimit as enforceBucket } from '../rate-limit';
 import { requirePermission, type Principal } from '../process-platform/context';
 import { PlatformNotificationService } from './notifications-service';
 import { assertVersion, audit, bumpCacheVersion, emitEvent, notFound, pageQuery, paged, requirePlatform, requireStepUp, securityEvent, type DbClient, type PlatformPrincipal } from './kernel';
@@ -173,6 +173,11 @@ export async function enforceRateLimit(db: DbClient, operationCode: string, prin
     cached = { at: Date.now(), policy: row ? { requests: row.requests + row.burst, windowSeconds: row.windowSeconds } : null }; policyCache.set(cacheKey, cached);
   }
   const policy = cached.policy ?? fallback;
-  try { checkRateLimit(principalScope + ':' + principalKey, { scope: operationCode, limit: policy.requests, windowMs: policy.windowSeconds * 1000 }); }
-  catch (error) { await securityEvent(db, { eventType: 'RATE_LIMIT_TRIGGERED', details: { operationCode, principalScope } }).catch(() => null); throw error; }
+  try { await enforceBucket(principalScope + ':' + principalKey, { scope: operationCode, limit: policy.requests, windowMs: policy.windowSeconds * 1000 }); }
+  catch (error) {
+    if (error instanceof AppError && error.code === 'RATE_LIMITED') {
+      await securityEvent(db, { eventType: 'RATE_LIMIT_TRIGGERED', details: { operationCode, principalScope } }).catch(() => null);
+    }
+    throw error;
+  }
 }

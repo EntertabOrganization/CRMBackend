@@ -22,14 +22,14 @@ export async function requireWorkspaceContext(request: NextRequest, rateLimit?: 
     if (!user) throw badRequest('CREDENTIAL_REVOKED', 'API credential principal is inactive.');
     const suppliedWorkspace = workspaceHeader(request);
     if (suppliedWorkspace && suppliedWorkspace !== credential.workspaceId) throw badRequest('WORKSPACE_CONTEXT_INVALID', 'Credential workspace cannot be overridden.');
-    if (rateLimit) rateLimitUser(`api:${credential.id}`, rateLimit);
+    if (rateLimit) await rateLimitUser(`api:${credential.id}`, rateLimit);
     await context().spaResources?.prepare(context(), request, user.id, credential.workspaceId);
     return { user, workspaceId: credential.workspaceId, actor: context().access.actor(user, credential.workspaceId), credential };
   }
   const user = await requireUser(request, context().store);
   const workspaceId = workspaceHeader(request);
   if (!workspaceId) throw badRequest('WORKSPACE_REQUIRED', 'X-Workspace-Id is required.');
-  if (rateLimit) rateLimitUser(user.id, rateLimit);
+  if (rateLimit) await rateLimitUser(user.id, rateLimit);
   await context().spaResources?.prepare(context(), request, user.id, workspaceId);
   return { user, workspaceId, actor: context().access.actor(user, workspaceId), credential: null };
 }

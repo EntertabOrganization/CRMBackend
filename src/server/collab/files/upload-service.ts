@@ -5,12 +5,13 @@ import { Body, type CollabSupport, fingerprint } from '../support';
 import type { DriveFile, DriveFileVersion, UploadSession } from './types';
 import type { FileService } from './file-service';
 import type { ProjectDriveService } from './project-drive-service';
-import { LocalObjectStorage, assertProcessingResult, type ObjectStorage, type FileContentProcessor, type ProcessingResult } from './object-storage';
+import { createObjectStorage } from './storage-config';
+import { assertProcessingResult, type ObjectStorage, type FileContentProcessor, type ProcessingResult } from './object-storage';
 import { EnvironmentContentProcessor } from './content-processor';
 import type { DocumentEditSession } from './editing-types';
 
 export class UploadService {
-  private objects: ObjectStorage = new LocalObjectStorage();
+  private objects: ObjectStorage = createObjectStorage();
   private processor: FileContentProcessor = new EnvironmentContentProcessor();
   constructor(private readonly support: CollabSupport, private readonly storages: ProjectDriveService, private readonly files: FileService) {}
   configure(objects: ObjectStorage, processor: FileContentProcessor) { this.objects = objects; this.processor = processor; }

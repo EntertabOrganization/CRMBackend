@@ -115,7 +115,7 @@ export async function computeMrrFacts(db: PrismaClient, p: string, reportingCurr
 registerJob({ type: 'billing.mrr', ownerModule: 'billing', maxAttempts: 3, async run(ctx) {
   const { prisma } = await import('../prisma-client');
   const p = String(ctx.payload.period ?? monthOf(new Date(Date.now() - 86400000)));
-  return computeMrrFacts(prisma, p, String(ctx.payload.reportingCurrency ?? process.env.BILLING_REPORTING_CURRENCY ?? 'USD'));
+  return computeMrrFacts(prisma, p, String(ctx.payload.reportingCurrency ?? 'USD'));
 } });
 registerSchedule({ name: 'billing.mrr.daily', ownerModule: 'billing', jobType: 'billing.mrr', dailyLocalTime: '02:15', timezone: 'UTC' });
 

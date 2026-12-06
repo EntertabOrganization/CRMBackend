@@ -5,7 +5,7 @@ import { AppError } from '../errors';
 import { requirePermission, type Principal } from '../process-platform/context';
 import { encrypt } from '../suite/kernel';
 import { assertVersion, audit, emitEvent, notFound, requirePlatform, type PlatformPrincipal, type Tx } from '../platform/kernel';
-import { adapterFor, connectionSecret, fingerprintSecret } from './providers';
+import { adapterFor, availableAiProviders, connectionSecret, fingerprintSecret } from './providers';
 import { allTools, SCENARIOS, toolByCode } from './registry';
 
 export const CLASSIFICATIONS = ['PUBLIC', 'INTERNAL', 'CONFIDENTIAL', 'RESTRICTED'] as const;
@@ -29,7 +29,7 @@ export function scenarioEnabled(settings: Awaited<ReturnType<typeof workspaceAiS
 export class AiConfigService {
   constructor(private readonly db: PrismaClient) {}
 
-  async providers() { return this.db.aiProvider.findMany({ where: { active: true }, orderBy: { code: 'asc' }, select: { id: true, code: true, name: true, adapterVersion: true } }); }
+  async providers() { return this.db.aiProvider.findMany({ where: { active: true, code: { in: availableAiProviders() } }, orderBy: { code: 'asc' }, select: { id: true, code: true, name: true, adapterVersion: true } }); }
   async models(raw: unknown) {
     const q = z.object({ capability: z.enum(['chat', 'json', 'transcription', 'image', 'embedding', 'tools']).optional() }).parse(raw);
     const rows = await this.db.aiModel.findMany({ where: { active: true }, orderBy: [{ providerId: 'asc' }, { modelKey: 'asc' }, { catalogVersion: 'desc' }] });
@@ -53,9 +53,10 @@ export class AiConfigService {
   async createConnection(actor: Principal | PlatformPrincipal, raw: unknown, requestId: string) {
     const platform = !('workspaceId' in actor);
     if (platform) requirePlatform(actor as PlatformPrincipal, 'ai.providers.manage'); else requirePermission(actor as Principal, 'ai.providers.manage');
-    const input = z.strictObject({ provider: z.enum(['OPENAI', 'AZURE_OPENAI', 'ANTHROPIC', 'GOOGLE_GEMINI', 'OPENROUTER', 'SANDBOX']), label: z.string().trim().min(1).max(120), region, endpoint: z.string().max(200).optional(),
+    const input = z.strictObject({ provider: z.enum(['OPENAI', 'OPENROUTER', 'SANDBOX']), label: z.string().trim().min(1).max(120), region, endpoint: z.string().max(200).optional(),
       allowedClassifications: z.array(z.enum(CLASSIFICATIONS)).min(1).default(['PUBLIC', 'INTERNAL']),
       secretSubmission: z.discriminatedUnion('mode', [z.strictObject({ mode: z.literal('VAULT_REF'), ref: z.string().regex(/^env:[A-Z][A-Z0-9_]{1,80}$/) }), z.strictObject({ mode: z.literal('BYOK'), apiKey: z.string().min(8).max(500) })]) }).parse(raw);
+    adapterFor(input.provider);
     if (platform && input.secretSubmission.mode !== 'VAULT_REF') throw new AppError('VALIDATION_FAILED', 'Platform connections use vault references.', 400);
     if (!platform && input.secretSubmission.mode !== 'BYOK') throw new AppError('VALIDATION_FAILED', 'Workspace connections bring their own key (BYOK).', 400);
     return this.db.$transaction(async tx => {

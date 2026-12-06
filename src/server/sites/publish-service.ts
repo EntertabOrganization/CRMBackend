@@ -4,7 +4,7 @@ import { AppError } from '../errors';
 import { parse, uuid } from '../process-platform/dto';
 import { command, evidence, lock, requirePermission, type Principal, type Tx } from '../process-platform/context';
 import { hashSecret, verifyHash } from '../security';
-import { checkRateLimit } from '../rate-limit';
+import { enforceRateLimit } from '../rate-limit';
 import { expectedVersion, inTx, newToken, notFound, sha256, systemEvent } from '../suite/kernel';
 import { isRtl, loadSite, PLATFORM_DOMAIN } from './support';
 import { SitesContentService } from './content-service';
@@ -200,7 +200,7 @@ export class SitesPublishService {
   }
   /** Public preview: read-only, noindex, analytics-excluded; never authorizes editor writes. */
   async preview(siteId: string, token: string, password: string | null, client: string) {
-    checkRateLimit(client, { scope: 'sites.preview', limit: 120, windowMs: 60000 });
+    await enforceRateLimit(client, { scope: 'sites.preview', limit: 120, windowMs: 60000 });
     const row = await this.db.sitePreviewToken.findUnique({ where: { tokenHash: sha256(token) } });
     if (!row || row.siteId !== siteId) throw notFound('Preview');
     if (row.revokedAt || row.expiresAt <= new Date()) throw new AppError('RESOURCE_EXPIRED', 'Preview link expired or was revoked.', 410);
@@ -258,7 +258,7 @@ export class SitesPublishService {
       scripts: scripts.filter(s => s.allowedCategory === 'NECESSARY' || consent.includes(s.allowedCategory)).map(s => ({ id: s.id, kind: s.kind, language: s.language, sourceHash: s.sourceHash, category: s.allowedCategory })) };
   }
   async renderPublic(raw: Record<string, string>, hostHeader: string | null, client: string) {
-    checkRateLimit(client, { scope: 'sites.public', limit: 1200, windowMs: 60000 });
+    await enforceRateLimit(client, { scope: 'sites.public', limit: 1200, windowMs: 60000 });
     const host = raw.host ?? hostHeader ?? '';
     return this.db.$transaction(async tx => {
       const { site, host: resolved } = await this.resolveHost(tx, host);

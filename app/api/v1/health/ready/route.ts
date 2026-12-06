@@ -1,5 +1,7 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/src/server/prisma-client';
+import { getRedis } from '@/src/server/redis';
+import { checkS3Bucket } from '@/src/server/collab/files/storage-config';
 
 export const runtime = 'nodejs';
 
@@ -19,6 +21,23 @@ export async function GET() {
         { success: false, error: { code: 'DATABASE_MIGRATIONS_NOT_READY', message: 'Database migrations are not ready.' } },
         { status: 503 },
       );
+    }
+    try {
+      const redis = await getRedis();
+      if (redis) await redis.ping();
+    } catch {
+      return NextResponse.json({
+        success: false,
+        error: { code: 'REDIS_UNAVAILABLE', message: 'Redis is temporarily unavailable.' },
+      }, { status: 503 });
+    }
+    try {
+      await checkS3Bucket();
+    } catch {
+      return NextResponse.json({
+        success: false,
+        error: { code: 'S3_UNAVAILABLE', message: 'Object storage is temporarily unavailable.' },
+      }, { status: 503 });
     }
     return NextResponse.json({
       success: true,

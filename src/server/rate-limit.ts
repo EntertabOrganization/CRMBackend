@@ -1,5 +1,7 @@
 import type { NextRequest } from 'next/server';
-import { tooManyRequests } from './errors';
+import { createHash } from 'node:crypto';
+import { AppError, tooManyRequests } from './errors';
+import { getRedis } from './redis';
 
 type RateLimitPolicy = {
   scope: string;
@@ -47,7 +49,7 @@ export const crmRateLimitPolicies = {
 export type CrmRateLimit = keyof typeof crmRateLimitPolicies;
 
 export function rateLimitUser(userId: string, policy: keyof typeof crmRateLimitPolicies) {
-  checkRateLimit(userId, crmRateLimitPolicies[policy]);
+  return enforceRateLimit(userId, crmRateLimitPolicies[policy]);
 }
 
 export function checkRateLimit(identifier: string, policy: RateLimitPolicy, now = Date.now()) {
@@ -72,7 +74,30 @@ export function checkRateLimit(identifier: string, policy: RateLimitPolicy, now 
 }
 
 export function rateLimitRequest(request: NextRequest, policy: RateLimitPolicy) {
-  checkRateLimit(clientIdentifier(request), policy);
+  return enforceRateLimit(clientIdentifier(request), policy);
+}
+
+const incrementBucket = `
+  local count = redis.call('INCR', KEYS[1])
+  if count == 1 then redis.call('PEXPIRE', KEYS[1], ARGV[1]) end
+  return count
+`;
+
+export async function enforceRateLimit(identifier: string, policy: RateLimitPolicy) {
+  let count: number;
+  try {
+    const redis = await getRedis();
+    if (redis) {
+      const hash = createHash('sha256').update(JSON.stringify([policy.scope, identifier])).digest('hex');
+      count = Number(await redis.eval(incrementBucket, { keys: [`crm:rate-limit:${hash}`], arguments: [String(policy.windowMs)] }));
+    } else {
+      return checkRateLimit(identifier, policy);
+    }
+  } catch (error) {
+    if (error instanceof AppError) throw error;
+    throw new AppError('RATE_LIMIT_UNAVAILABLE', 'The rate limit service is temporarily unavailable.', 503);
+  }
+  if (count > policy.limit) throw tooManyRequests();
 }
 
 export function resetRateLimits() {

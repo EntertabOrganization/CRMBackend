@@ -7,7 +7,7 @@ const handlers = collabRouteHandlers('public/files', () => appContext.collab.rou
 export async function GET(request: NextRequest, context: Parameters<typeof handlers.GET>[1]) {
   let response;
   try {
-    rateLimitRequest(request, { scope: 'public.file.read', limit: 60, windowMs: 60_000 });
+    await rateLimitRequest(request, { scope: 'public.file.read', limit: 60, windowMs: 60_000 });
     response = await handlers.GET(request, context);
   } catch (error) { response = fail(error); }
   response.headers.set('Cache-Control', 'private, no-store');

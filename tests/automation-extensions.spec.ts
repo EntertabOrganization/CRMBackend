@@ -83,7 +83,7 @@ describe('Custom trigger ingestion', () => {
     const t = await setup();
     const rule = t.publish(t.rule({ conditions: { type: 'CONDITION', field: 'trigger.payload.status', operator: 'EQ', value: 'SHIPPED' } }));
     expect(rule.state).toBe('ACTIVE');
-    const result = t.invoke({ targetId: t.deal.id, eventId: 'evt-1', payload: { carrier: 'DHL', weight: 2.5, status: 'SHIPPED' } });
+    const result = await t.invoke({ targetId: t.deal.id, eventId: 'evt-1', payload: { carrier: 'DHL', weight: 2.5, status: 'SHIPPED' } });
     expect(result).toMatchObject({ accepted: true, matchedRules: 1, jobsCreated: 1, duplicate: false });
     await t.A.runner.runDue();
     const [activity] = t.app.store.state.crmActivities;
@@ -93,7 +93,7 @@ describe('Custom trigger ingestion', () => {
     // The payload never wrote anything by itself: the Deal is untouched apart from what actions did through services.
     expect(t.app.store.state.crmDeals.find((deal) => deal.id === t.deal.id)!.title).toBe('Big deal');
 
-    const noMatch = t.invoke({ targetId: t.deal.id, eventId: 'evt-2', payload: { carrier: 'UPS', status: 'DELIVERED' } });
+    const noMatch = await t.invoke({ targetId: t.deal.id, eventId: 'evt-2', payload: { carrier: 'UPS', status: 'DELIVERED' } });
     expect(noMatch.jobsCreated).toBe(0);
     expect(t.app.store.state.automationExecutions.some((run) => run.status === 'SKIPPED_CONDITION')).toBe(true);
   });
@@ -131,18 +131,18 @@ describe('Custom trigger ingestion', () => {
     const t = await setup();
     t.publish(t.rule());
     const body = { targetId: t.deal.id, eventId: 'same-event', payload: { carrier: 'DHL' } };
-    expect(t.invoke(body).jobsCreated).toBe(1);
-    expect(t.invoke(body)).toMatchObject({ jobsCreated: 0, duplicate: true });
+    expect((await t.invoke(body)).jobsCreated).toBe(1);
+    expect(await t.invoke(body)).toMatchObject({ jobsCreated: 0, duplicate: true });
     await t.A.runner.runDue();
     expect(t.app.store.state.crmActivities).toHaveLength(1);
-    for (let i = 0; i < 298; i += 1) t.invoke({ targetId: t.deal.id, eventId: `e${i}`, payload: { carrier: 'DHL' } });
+    for (let i = 0; i < 298; i += 1) await t.invoke({ targetId: t.deal.id, eventId: `e${i}`, payload: { carrier: 'DHL' } });
     await expectAppError(() => t.invoke({ targetId: t.deal.id, eventId: 'overflow', payload: { carrier: 'DHL' } }), 'RATE_LIMITED', 429);
   });
 
   it('disabling an extension pauses dependent Rules and makes pending jobs fail safely; history stays readable', async () => {
     const t = await setup();
     const rule = t.publish(t.rule({ timing: { mode: 'DELAY', delayMinutes: 10 } }));
-    t.invoke({ targetId: t.deal.id, eventId: 'e1', payload: { carrier: 'DHL' } });
+    await t.invoke({ targetId: t.deal.id, eventId: 'e1', payload: { carrier: 'DHL' } });
     t.A.extensions.setEnabled(t.user, t.ws, t.trigger.id, false);
     expect(t.A.rules.get(t.user, t.ws, rule.id).state).toBe('PAUSED');
     await expectAppError(() => t.invoke({ targetId: t.deal.id, eventId: 'e2', payload: { carrier: 'DHL' } }), 'AUTOMATION_TRIGGER_NOT_SUPPORTED', 404);

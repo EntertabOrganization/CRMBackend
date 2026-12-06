@@ -9,7 +9,7 @@ import { CommerceOrderService } from '../order-service';
 import { CommercePaymentCommandService } from '../payment-command-service';
 import { CommerceReconciliationService } from '../reconciliation-service';
 import { newToken, requestHash, sha256, systemEvent } from '../../suite/kernel';
-import { checkRateLimit } from '../../rate-limit';
+import { enforceRateLimit } from '../../rate-limit';
 
 /**
  * Payment orchestration seam (spec OnlineStore-Commerce/06 + 11). Shared Payments owns attempts, captures and refunds;
@@ -106,7 +106,7 @@ export class CommercePaymentLinkService {
   }
   /** Public resolution of a payment link: order summary without PII. */
   async resolveLink(token: string, client: string) {
-    checkRateLimit(client, { scope: 'commerce.payment-link', limit: 60, windowMs: 60000 });
+    await enforceRateLimit(client, { scope: 'commerce.payment-link', limit: 60, windowMs: 60000 });
     return this.db.$transaction(async tx => {
       const row = await tx.commerceCheckoutLink.findUnique({ where: { tokenHash: sha256(token) } });
       if (!row || !row.orderId) throw new AppError('NOT_FOUND', 'Link was not found.', 404);

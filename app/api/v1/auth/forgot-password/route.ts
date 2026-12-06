@@ -6,7 +6,7 @@ import { route } from '@/src/server/response';
 
 export async function POST(request: NextRequest) {
   return route(async () => {
-    rateLimitRequest(request, authRateLimitPolicies.forgotPassword);
+    await rateLimitRequest(request, authRateLimitPolicies.forgotPassword);
     const body = await readJson<{ email: string }>(request);
     await appContext.auth.forgotPassword(body.email);
     // The reset token only travels by email.

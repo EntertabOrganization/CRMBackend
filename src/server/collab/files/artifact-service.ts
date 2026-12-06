@@ -8,13 +8,14 @@ import { Body } from '../support';
 import { CollaborationModule } from '..';
 import { UnconfiguredFilePort } from '../../ports';
 import { evidence, lock, type Principal, type Tx } from '../../process-platform/context';
-import { LocalObjectStorage, assertProcessingResult, type FileContentProcessor, type ObjectStorage } from './object-storage';
+import { createObjectStorage } from './storage-config';
+import { assertProcessingResult, type FileContentProcessor, type ObjectStorage } from './object-storage';
 import { EnvironmentContentProcessor } from './content-processor';
 
 export type PreparedFileArtifact = { workspaceId: string; objectKey: string; checksum: string; size: number; mimeType: string };
 /** Files owns immutable content and metadata publication. Domain export workers never insert Files rows themselves. */
 export class FileArtifactService {
-  constructor(private readonly objects: ObjectStorage = new LocalObjectStorage(),
+  constructor(private readonly objects: ObjectStorage = createObjectStorage(),
     private readonly processor: FileContentProcessor = new EnvironmentContentProcessor()) {}
   async prepare(workspaceId: string, content: Buffer, mimeType: string): Promise<PreparedFileArtifact> {
     if (content.length > 50_000_000) throw new AppError('FILE_TOO_LARGE', 'Artifact exceeds processing limits.', 413);

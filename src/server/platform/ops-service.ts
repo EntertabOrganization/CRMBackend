@@ -24,7 +24,8 @@ export const redactForLog = redact;
 /** Provider readiness reports configuration only, never values. Missing optional providers degrade, they do not kill liveness. */
 const PROVIDERS: Record<string, string[]> = {
   notificationsEmail: ['NOTIFICATION_EMAIL_PROVIDER'], notificationsPush: ['NOTIFICATION_PUSH_PROVIDER'], billingPayments: ['BILLING_PAYMENT_PROVIDER'],
-  aiGateway: ['AI_GATEWAY_URL'], fileProcessor: ['FILE_PROCESSOR_URL'], mfaVerifier: ['PLATFORM_MFA_VERIFIER_SECRET'], restoreRunner: ['RESTORE_TEST_RUNNER_URL'],
+  aiOpenAi: ['AI_OPENAI_KEY'], aiOpenRouter: ['AI_OPENROUTER_KEY'], aiGateway: ['AI_GATEWAY_URL'],
+  fileProcessor: ['FILE_PROCESSOR_URL'], mfaVerifier: ['PLATFORM_MFA_VERIFIER_SECRET'], restoreRunner: ['RESTORE_TEST_RUNNER_URL'],
 };
 export function providerHealth() { return Object.fromEntries(Object.entries(PROVIDERS).map(([name, vars]) => [name, vars.every(v => process.env[v]) ? 'CONFIGURED' : 'NOT_CONFIGURED'])); }
 const environment = () => process.env.APP_ENV ?? process.env.NODE_ENV ?? 'development';

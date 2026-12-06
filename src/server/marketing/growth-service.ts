@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { AppError, isAppError } from '../errors';
 import { decimal, parse, uuid } from '../process-platform/dto';
 import { evidence, lock, requirePermission, resolvePrincipal, type Principal } from '../process-platform/context';
-import { checkRateLimit } from '../rate-limit';
+import { enforceRateLimit } from '../rate-limit';
 import { allocate, assertAllocation, decrypt, inTx, newToken, notFound, safeUrl, sha256, systemEvent } from '../suite/kernel';
 import { adAudienceAdapter } from '../suite/providers';
 import { WorkflowExecutionService } from '../workflows/execution-service';
@@ -56,7 +56,7 @@ export class MarketingGrowthService {
   }
   /** Controlled redirect: only pre-registered, validated destinations (no open redirect); click counted once per recipient. */
   async track(token: string, query: Record<string, string>, client: string, userAgent: string) {
-    checkRateLimit(client, { scope: 'marketing.track', limit: 300, windowMs: 60000 });
+    await enforceRateLimit(client, { scope: 'marketing.track', limit: 300, windowMs: 60000 });
     return this.db.$transaction(async tx => {
       const link = await tx.marketingTrackingLink.findUnique({ where: { tokenHash: sha256(token) } });
       if (!link) throw notFound('Link');

@@ -5,7 +5,7 @@ import { rateLimitRequest } from '@/src/server/rate-limit';
 export async function GET(request: NextRequest, context: { params: Promise<{ id: string }> }) {
   let response;
   try {
-    rateLimitRequest(request, { scope: 'file.delivery', limit: 60, windowMs: 60_000 });
+    await rateLimitRequest(request, { scope: 'file.delivery', limit: 60, windowMs: 60_000 });
     const { id } = await context.params;
     const result = await runStateUnit(() => appContext.collab.files.delivery.redeem(id, request.nextUrl.searchParams,
       request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ?? 'unknown'));

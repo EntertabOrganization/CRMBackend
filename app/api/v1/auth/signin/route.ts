@@ -6,7 +6,7 @@ import { route } from '@/src/server/response';
 
 export async function POST(request: NextRequest) {
   return route(async () => {
-    rateLimitRequest(request, authRateLimitPolicies.signin);
+    await rateLimitRequest(request, authRateLimitPolicies.signin);
     const body = await readJson<{ email: string; password: string }>(request);
     return appContext.auth.signin(body.email, body.password, clientInfo(request));
   });

@@ -1,22 +1,22 @@
 import { Prisma, type PrismaClient } from '@prisma/client';
+import { getPlanTiers, type PlanCode } from './plan-prices';
 
 type Db = PrismaClient | Prisma.TransactionClient;
 export type PlanPeriod = 'MONTHLY' | 'YEARLY';
 
-/** The three Entertab CRM tiers. Prices are USD; the yearly price is the monthly price times ten. */
-export const PLAN_TIERS = [
-  { code: 'basic', name: 'Basic', monthly: 29, yearly: 290 },
-  { code: 'professional', name: 'Professional', monthly: 50, yearly: 500 },
-  { code: 'advanced', name: 'Advanced', monthly: 100, yearly: 1000 },
-] as const;
-export type PlanCode = (typeof PLAN_TIERS)[number]['code'];
-
 const SYSTEM_USER = '00000000-0000-0000-0000-000000000000';
 
-/** Creates the plans, a published version each and their monthly and yearly prices, once. */
+/** Publishes the configured tier prices while retaining the rows referenced by existing subscriptions. */
 export async function ensurePlans(db: Db, createdBy = SYSTEM_USER) {
+  if ('$transaction' in db) {
+    return db.$transaction(tx => publishPlans(tx, createdBy), { maxWait: 10_000, timeout: 60_000 });
+  }
+  return publishPlans(db, createdBy);
+}
+
+async function publishPlans(db: Prisma.TransactionClient, createdBy: string) {
   const out: Record<string, { planId: string; versionId: string; prices: Record<PlanPeriod, string> }> = {};
-  for (const tier of PLAN_TIERS) {
+  for (const tier of getPlanTiers()) {
     const plan = await db.billingPlan.upsert({ where: { code: tier.code }, create: { code: tier.code, name: tier.name, createdBy }, update: { name: tier.name, status: 'ACTIVE' } });
     let version = await db.billingPlanVersion.findFirst({ where: { planId: plan.id, status: 'PUBLISHED' }, orderBy: { version: 'desc' } });
     if (!version) {
@@ -25,9 +25,9 @@ export async function ensurePlans(db: Db, createdBy = SYSTEM_USER) {
     }
     const prices = {} as Record<PlanPeriod, string>;
     for (const [period, amount] of [['MONTHLY', tier.monthly], ['YEARLY', tier.yearly]] as const) {
-      let price = await db.billingPrice.findFirst({ where: { planVersionId: version.id, currency: 'USD', period }, orderBy: { effectiveAt: 'desc' } });
+      let price = await db.billingPrice.findFirst({ where: { planVersionId: version.id, currency: 'USD', period, effectiveAt: { lte: new Date() } }, orderBy: [{ effectiveAt: 'desc' }, { createdAt: 'desc' }] });
       if (!price || !price.amount.equals(new Prisma.Decimal(amount))) {
-        price = await db.billingPrice.create({ data: { planVersionId: version.id, currency: 'USD', amount: new Prisma.Decimal(amount), period, effectiveAt: new Date('2026-01-01T00:00:00Z') } });
+        price = await db.billingPrice.create({ data: { planVersionId: version.id, currency: 'USD', amount: new Prisma.Decimal(amount), period, effectiveAt: new Date() } });
       }
       prices[period] = price.id;
     }
@@ -55,7 +55,7 @@ export async function activateWorkspacePlan(db: Db, input: {
 }) {
   const existing = await db.billingSubscription.findFirst({ where: { workspaceId: input.workspaceId } });
   if (existing) return { subscription: existing, created: false };
-  const tier = PLAN_TIERS.find((item) => item.code === input.planCode);
+  const tier = getPlanTiers().find((item) => item.code === input.planCode);
   if (!tier) throw new Error(`Unknown plan ${input.planCode}`);
   const catalog = (await ensurePlans(db, input.actorUserId))[tier.code];
   const start = input.start ?? new Date();

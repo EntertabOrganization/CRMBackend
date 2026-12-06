@@ -15,7 +15,7 @@ const credentials = z.object({
 
 export async function POST(request: NextRequest) {
   return route(async () => {
-    rateLimitRequest(request, authRateLimitPolicies.verifyEmail);
+    await rateLimitRequest(request, authRateLimitPolicies.verifyEmail);
     const parsedBody = requestBody.safeParse(await readJson(request, 4096));
     if (!parsedBody.success) throw badRequest('INVITATION_INVALID', 'Invitation is invalid or has expired.');
     const body = parsedBody.data;

@@ -9,7 +9,7 @@ import { z } from 'zod';
 import { CrmCommerceOwnerService } from '../crm-commerce-owner-service';
 import { evidence } from '../process-platform/context';
 import { CommerceCartService } from './cart-service';
-import { checkRateLimit } from '../rate-limit';
+import { enforceRateLimit } from '../rate-limit';
 
 export function customerOrderProjection(row:CommerceOrder){
   return {id:row.id,status:row.status,paymentStatus:row.paymentStatus,currency:row.currency,total:row.total.toFixed(6),createdAt:row.createdAt};
@@ -107,7 +107,7 @@ export class CommerceCustomerService {
       const scope=await this.publications.publicScope(tx,slug);
       await lock(tx,scope.store.workspaceId,'commerce:configuration');
       const {store}=await this.publications.publicScope(tx,slug),account=await this.session(tx,store,authorization);
-      checkRateLimit(account.id,{scope:'commerce.customer-reorder',limit:20,windowMs:60000});
+      await enforceRateLimit(account.id,{scope:'commerce.customer-reorder',limit:20,windowMs:60000});
       const order=await tx.commerceOrder.findFirst({where:{workspaceId:store.workspaceId,storeId:store.id,customerAccountId:account.id,id}});
       if(!order)throw new AppError('COMMERCE_ORDER_NOT_FOUND','Order was not found.',404);
       const snapshot=z.object({lines:z.array(z.unknown())}).safeParse(order.snapshot);

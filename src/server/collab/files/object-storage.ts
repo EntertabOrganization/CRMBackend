@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { link, mkdir, open, readFile, rm, unlink } from 'node:fs/promises';
 import path from 'node:path';
+import { S3Client } from '@aws-sdk/client-s3';
 import { AppError } from '../../errors';
+import { S3ObjectStorage } from './s3-object-storage';
 
 export interface ObjectStorage {
   putImmutable(key: string, bytes: Buffer): Promise<void>;
@@ -9,6 +11,21 @@ export interface ObjectStorage {
   remove?(key: string): Promise<void>;
   purgeMultipart?(workspaceId: string, sessionId: string): Promise<void>;
 }
+
+export function assertObjectKey(key: string) {
+  if (!/^[a-f0-9-]{36}\/(?:uploads|objects)\/[A-Za-z0-9/_-]+$/.test(key)) {
+    throw new AppError('FILE_OBJECT_INVALID', 'Invalid object identity.', 409);
+  }
+}
+
+export function multipartPartsKey(workspaceId: string, sessionId: string) {
+  const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+  if (!uuid.test(workspaceId) || !uuid.test(sessionId)) {
+    throw new AppError('FILE_OBJECT_INVALID', 'Invalid multipart identity.', 409);
+  }
+  return `${workspaceId}/uploads/${sessionId}/parts`;
+}
+
 export interface FileContentProcessor {
   assertConfigured?(): void;
   process(bytes: Buffer, mimeType: string, signal?: AbortSignal): Promise<ProcessingResult>;
@@ -27,7 +44,7 @@ export class UnconfiguredContentProcessor implements FileContentProcessor {
 export class LocalObjectStorage implements ObjectStorage {
   constructor(private readonly root = path.resolve(process.env.FILE_OBJECT_ROOT ?? '.local-file-objects')) {}
   private filename(key: string) {
-    if (!/^[a-f0-9-]{36}\/(?:uploads|objects)\/[A-Za-z0-9/_-]+$/.test(key) || key.split('/').some(part => part === '.' || part === '..')) throw new AppError('FILE_OBJECT_INVALID', 'Invalid object identity.', 409);
+    assertObjectKey(key);
     const resolved = path.resolve(this.root, ...key.split('/'));
     if (!resolved.startsWith(path.resolve(this.root) + path.sep)) throw new AppError('FILE_OBJECT_INVALID', 'Invalid object identity.', 409);
     return resolved;
@@ -55,9 +72,7 @@ export class LocalObjectStorage implements ObjectStorage {
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   }
   async purgeMultipart(workspaceId: string, sessionId: string) {
-    const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
-    if (!uuid.test(workspaceId) || !uuid.test(sessionId)) throw new AppError('FILE_OBJECT_INVALID', 'Invalid multipart identity.', 409);
-    const target = this.filename(`${workspaceId}/uploads/${sessionId}/parts`);
+    const target = this.filename(multipartPartsKey(workspaceId, sessionId));
     // filename resolves and verifies that the exact protocol directory remains inside the configured private root.
     await rm(target, { recursive: true, force: true });
   }

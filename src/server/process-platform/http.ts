@@ -4,7 +4,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { isAppError } from '../errors';
 import { prisma } from '../prisma-client';
 import { readJson,readRawBody } from '../request';
-import { checkRateLimit,processRateLimitPolicies } from '../rate-limit';
+import { enforceRateLimit,processRateLimitPolicies } from '../rate-limit';
 import { authenticate, type Principal } from './context';
 
 export type PackHandler = (context: { actor: Principal; body: unknown; query: Record<string, string>;
@@ -47,7 +47,7 @@ export class PackRouter {
       if (!match) return NextResponse.json({ success: false, error: { code: 'RESOURCE_NOT_FOUND',
         message: 'Resource was not found.', details: null }, requestId }, { status: 404 });
       const actor = match.entry.public ? null : await authenticate(prisma,request);
-      if (actor) checkRateLimit(actor.workspaceId + ':' + actor.userId,request.method==='GET' ? processRateLimitPolicies.read : processRateLimitPolicies.write);
+      if (actor) await enforceRateLimit(actor.workspaceId + ':' + actor.userId,request.method==='GET' ? processRateLimitPolicies.read : processRateLimitPolicies.write);
       const rawBody = match.entry.signed ? await readRawBody(request,262144) : undefined;
       const body = match.entry.signed ? {} : request.method === 'GET' ? {} : await readJson(request, 262144);
       const context = { body,rawBody,query: Object.fromEntries(request.nextUrl.searchParams),params: match.params,request };

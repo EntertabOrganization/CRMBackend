@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { AppError } from '../errors';
 import type { Principal } from '../process-platform/context';
 import { emitEvent, notFound, requirePlatform, type PlatformPrincipal } from '../platform/kernel';
+import { isManagedPlan } from './plan-prices';
 import { assertServiceIdentity, billingAudit, checkEntitlement, currency, effectiveEntitlements, ensureDefinitions, money, recomputeEntitlements, validateEntitlementValue } from './support';
 
 const code = z.string().regex(/^[a-z][a-z0-9_.-]{1,60}$/);
@@ -94,7 +95,7 @@ export class BillingCatalogService {
   }
   private async versionDetail(db: Prisma.TransactionClient | PrismaClient, versionId: string) {
     const version = await db.billingPlanVersion.findUniqueOrThrow({ where: { id: versionId } });
-    const [plan, ents, prices] = await Promise.all([db.billingPlan.findUniqueOrThrow({ where: { id: version.planId } }), db.billingPlanEntitlement.findMany({ where: { versionId } }), db.billingPrice.findMany({ where: { planVersionId: versionId }, orderBy: { effectiveAt: 'desc' } })]);
+    const [plan, ents, prices] = await Promise.all([db.billingPlan.findUniqueOrThrow({ where: { id: version.planId } }), db.billingPlanEntitlement.findMany({ where: { versionId } }), db.billingPrice.findMany({ where: { planVersionId: versionId }, orderBy: [{ effectiveAt: 'desc' }, { createdAt: 'desc' }] })]);
     const defs = await db.billingEntitlementDefinition.findMany({ where: { id: { in: ents.map(e => e.definitionId) } } });
     return { ...version, plan: { id: plan.id, code: plan.code, name: plan.name }, entitlements: Object.fromEntries(ents.map(e => [defs.find(d => d.id === e.definitionId)?.code, e.value])), prices };
   }
@@ -110,7 +111,7 @@ export class BillingCatalogService {
       if (versions.some(o => o.planId === v.planId && o.version > v.version)) continue;
       const detail = await this.versionDetail(this.db, v.id);
       const now = new Date();
-      const prices = detail.prices.filter(p => p.effectiveAt <= now && (!q.currency || p.currency === q.currency) && (!q.period || p.period === q.period))
+      const prices = detail.prices.filter(p => p.effectiveAt <= now && (!isManagedPlan(plan.code) || p.currency === 'USD') && (!q.currency || p.currency === q.currency) && (!q.period || p.period === q.period))
         .filter((p, i, all) => all.findIndex(o => o.currency === p.currency && o.period === p.period) === i);
       if (prices.length) out.push({ planVersionId: v.id, plan: detail.plan, version: v.version, trialDays: v.trialDays, entitlements: detail.entitlements, prices: prices.map(p => ({ id: p.id, currency: p.currency, amount: p.amount.toFixed(), period: p.period })) });
     }

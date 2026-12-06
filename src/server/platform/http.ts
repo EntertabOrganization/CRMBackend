@@ -4,7 +4,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { isAppError, isZodError, zodDetails } from '../errors';
 import { prisma } from '../prisma-client';
 import { readJson, readRawBody } from '../request';
-import { checkRateLimit, processRateLimitPolicies } from '../rate-limit';
+import { enforceRateLimit, processRateLimitPolicies } from '../rate-limit';
 import { authenticate, type Principal } from '../process-platform/context';
 import { authenticateUser, resolvePlatformPrincipal, type PlatformPrincipal, type UserPrincipal } from './kernel';
 
@@ -50,11 +50,11 @@ export class SuiteRouter {
       if (entry.kind === 'public') result = await entry.handler(ctx);
       else if (entry.kind === 'workspace') {
         const actor = await authenticate(prisma, request);
-        checkRateLimit(actor.workspaceId + ':' + actor.userId, request.method === 'GET' ? processRateLimitPolicies.read : processRateLimitPolicies.write);
+        await enforceRateLimit(actor.workspaceId + ':' + actor.userId, request.method === 'GET' ? processRateLimitPolicies.read : processRateLimitPolicies.write);
         result = await entry.handler({ ...ctx, actor });
       } else {
         const user = await authenticateUser(request.headers.get('authorization'));
-        checkRateLimit('user:' + user.userId, request.method === 'GET' ? processRateLimitPolicies.read : processRateLimitPolicies.write);
+        await enforceRateLimit('user:' + user.userId, request.method === 'GET' ? processRateLimitPolicies.read : processRateLimitPolicies.write);
         result = entry.kind === 'platform' ? await entry.handler({ ...ctx, actor: await resolvePlatformPrincipal(prisma, user.userId) }) : await entry.handler({ ...ctx, actor: user });
       }
       const listed = result && typeof result === 'object' && 'data' in result && 'meta' in result;

@@ -38,24 +38,29 @@ npm run db:health
 npm run db:stop
 ```
 
-The readiness endpoint is `GET /api/v1/health/ready`. A database outage returns a sanitized `503 DATABASE_UNAVAILABLE` response instead of an unhandled error.
+The readiness endpoint is `GET /api/v1/health/ready`. It reports PostgreSQL and migration status and checks Redis and S3 when configured. Dependency failures return a sanitized 503 response.
 
 ## Coolify deployment with Railpack
 
-In the Coolify project, create `staging` and `production` environments. Give each environment its own backend application, frontend application, PostgreSQL database, persistent file volume, and runtime secrets. Verify staging before promoting the same revision to production. Use the Railpack build strategy for both Git repositories and set `RAILPACK_NODE_VERSION=24` as a build variable.
+Create separate Coolify environments for staging and production. Each environment needs its own backend, frontend, PostgreSQL, Redis and private S3 bucket. Use Railpack for the two Git repositories and set `RAILPACK_NODE_VERSION=24` as a build variable.
 
 | Application | Build command | Start command | Port | Health check |
 | --- | --- | --- | --- | --- |
 | `crm-backend` | `npm run build:coolify` | `exec node Script/Start-Coolify.cjs` | `3001` | `/api/v1/health/ready` |
 | `crm-frontend` | `npm run build` | `npm run start:coolify` | `3000` | `/login` |
 
-- Set `PORT` to the matching internal port and configure it under Ports Exposes. Keep one backend instance per environment. The backend start command runs the API and PostgreSQL worker in the same container. Give Coolify a stop grace period of at least 25 seconds so both processes can drain.
-- Attach a persistent volume at `/data/crm-files` to the backend application and set `FILE_OBJECT_ROOT=/data/crm-files`. The two processes share that path. For uploads, configure `FILE_PROCESSOR_URL`, `FILE_PROCESSOR_TOKEN`, and `INTERNAL_JOB_TOKEN`. Configure scheduled tasks on the backend application to POST to the local `upload-processing`, `upload-cleanup`, and `file-object-garbage` job endpoints with `x-internal-job-token`. [File job routes and limits](src/server/collab/files/FILES.md)
-- Set the backend's `DATABASE_URL` to the database for that environment and `APP_ENV` to `staging` or `production`. Enable `CRM_RUN_MIGRATIONS=true` only after approving the target. On startup the new revision runs `prisma migrate deploy` before either process starts. For a separately managed migration step, use `npm run prisma:deploy` from the new revision and keep the startup flag disabled. The migration role needs permission to install `btree_gist` for the calendar migration.
-- Give the frontend a public HTTPS domain and set its origin as backend `APP_FRONTEND_URL`. Set frontend `CRM_BACKEND_URL` to a reachable API URL in the same environment. Use a private service address when configured, or the API HTTPS domain. API `APP_URL` should use that public API origin for guest invitation links and billing return pages. Public callbacks require a reachable HTTPS API URL.
-- PostgreSQL owns the worker queue, schedules, and leases. This deployment can start without Redis. Request limits backed by memory apply per process.
+- Set each app's `PORT` and **Ports Exposes** to the port above. Give the backend a stop grace period of at least 25 seconds for the API and PostgreSQL worker.
+- Import the backend [environment template](.env.example) under **Environment Variables** and replace local values. Set these as runtime variables. Set `APP_ENV` to `staging` or `production`. Set `APP_URL` to the public API URL, `APP_FRONTEND_URL` to the frontend URL, and `CORS_ORIGIN` to the allowed browser origin or comma-separated origins. Use exact origins including the scheme and port when present, with no trailing slash. Give the frontend `CRM_BACKEND_URL` reachable from its container.
+- Add PostgreSQL and Redis or Valkey to the same Coolify destination network. Copy their respective **internal URLs** into `DATABASE_URL` and `REDIS_URL`. PostgreSQL stores durable application data and jobs. Redis shares request limits and is checked by readiness when configured. Leave Redis blank for in-memory limits in local development.
+- Approve the PostgreSQL target before setting `CRM_RUN_MIGRATIONS=true`. The startup process applies migrations before syncing prices and starting the API and worker. Alternatively, run `npm run prisma:deploy` on the target revision and leave startup migrations disabled. The migration role needs permission to install `btree_gist`.
+- Set the `S3_*` values for a private AWS bucket or an S3-compatible service supporting conditional object creation. For a service on Coolify, use its S3 API address, join it to the app's destination network, and point `S3_ENDPOINT` at the endpoint reachable from the backend container. For AWS S3 omit the endpoint. The S3 principal needs bucket listing and object read, write and delete access. Copy files from an existing local volume into the bucket under their exact existing object keys before enabling S3 for an existing deployment. Leave the S3 credentials and bucket blank for local filesystem storage during development.
+- Set separate `JWT_ACCESS_SECRET` and `JWT_REFRESH_SECRET` values of at least 32 bytes. Keep prior `SUITE_DATA_KEY` values on existing deployments that already encrypted data with that key. New deployments can derive the suite key from their access secret, which must be kept stable for decryption. Set one `GOOGLE_CLIENT_ID` on the backend and register the frontend's HTTPS origin with that Google web client. The frontend reads the client ID and plan prices at runtime.
+- Set the six `BILLING_*_PRICE` values as USD amounts, such as `29.99`. Restart the backend after changes. Price synchronization retains the records attached to existing subscriptions and invoices.
+- Set `AI_OPENAI_KEY` and/or `AI_OPENROUTER_KEY`. Create and verify the corresponding platform provider connections using `env:AI_OPENAI_KEY` or `env:AI_OPENROUTER_KEY`, then configure model prices, scenario routes and usage policies. The deployed AI CoPilot offers OpenAI and OpenRouter.
 
-Coolify documents the [Railpack command fields](https://coolify.io/docs/applications/builds/railpack), [persistent volumes](https://coolify.io/docs/applications/configuration/persistent-storage), and [health checks](https://coolify.io/docs/applications/configuration/health-checks).
+Additional integrations activate separately. File upload completion needs a trusted malware scanner and processor, and the existing cleanup and processing jobs need a scheduler token. Email/password account verification, live payment collection and other modules that call outside services need their provider credentials. See [file processing and scheduler configuration](src/server/collab/files/FILES.md) and the module sections below.
+
+Coolify docs include [Railpack](https://coolify.io/docs/applications/builds/railpack), [PostgreSQL](https://coolify.io/docs/databases/postgresql), [Redis](https://coolify.io/docs/databases/redis) and [service networking](https://coolify.io/docs/services/configuration/networking).
 
 ## Validation
 
@@ -74,7 +79,7 @@ npm run test:all
 
 The endpoint audit discovers route files automatically, rejects missing coverage, and requires protected routes to be exercised using valid credentials.
 
-Files use a private durable `FILE_OBJECT_ROOT` volume shared by every worker. Configure the scanner/processing provider and schedule the authenticated `upload-processing`, `upload-cleanup` and `file-object-garbage` jobs regularly. Permanent purge commits metadata removal and cleanup intents together; the garbage worker deletes bytes after the last Version reference is removed. Provider configuration, scheduler contracts and retention behavior are documented in [FILES.md](src/server/collab/files/FILES.md).
+Files use a shared private S3 bucket or a durable `FILE_OBJECT_ROOT` volume for filesystem storage. Configure the scanner/processing provider and schedule the authenticated `upload-processing`, `upload-cleanup` and `file-object-garbage` jobs regularly. Permanent purge commits metadata removal and cleanup intents together; the garbage worker deletes bytes after the last Version reference is removed. Provider configuration, scheduler contracts and retention behavior are documented in [FILES.md](src/server/collab/files/FILES.md).
 
 ## Business suite (Online Store, Marketing, HR & Time, Sites)
 
@@ -83,7 +88,7 @@ Specifications: `docs/Logic/TrueCRM_Commerce_Marketing_HR_Sites_Codex_Pack`. Dom
 - Admin consoles: `/commerce`, `/marketing`, `/hr`, `/sites` (workspace sign-in; every action calls the documented REST contract).
 - Public surfaces: storefront and customer portal at `/store/<slug>`; published sites at `/s/<path>` resolved by verified host (`?host=` for platform previews).
 - Background work runs through `SuiteWorkers` (campaign schedules and delivery, ad audience sync, repeat-sale journeys, HR access revocation and anomaly detection, scheduled site releases).
-- External providers use `env:NAME` secret references (see `.env.example`). Only deterministic SANDBOX adapters are exercised by tests; live SES/SMTP/Twilio/WhatsApp/Meta, Google Ads, TLS issuance and the AI gateway require staging credentials.
+- External providers use `env:NAME` secret references. Only deterministic SANDBOX adapters are exercised by tests; live SES/SMTP/Twilio/WhatsApp/Meta, Google Ads, TLS issuance and the AI gateway require staging credentials.
 - Contract suites: `tests/modules/TrueCRM_Commerce_Marketing_HR_Sites_Codex_Pack`, bound to the application by `tests/support/truecrm-contract-adapter.ts` against the owned database `truecrm_suite_contract_test`.
 
 ## Final modules (Platform Services, Subscription Billing, Partner Program, Knowledge Base, AI CoPilot)
@@ -115,7 +120,7 @@ Production type checking uses `tsconfig.build.json` to exclude the independent d
 
 ### Filling the local integration configuration
 
-The local `.env` contains configuration slots matching `.env.example`. Keep real credentials in `.env` (Git ignores it). Existing values must be preserved when adding missing slots. Restart the API and workers after editing configuration.
+The local `.env` contains core settings from `.env.example`. Add the variables below when enabling the corresponding optional integrations. Git ignores `.env`. Restart the API and workers after editing configuration.
 
 - Billing: fill the selected provider's `BILLING_STRIPE_*` or `BILLING_XPAY_*` credentials, choose `BILLING_PAYMENT_PROVIDER=STRIPE|XPAY`, and supply the approved `BILLING_TAX_POLICY_JSON` policy. Keep unselected credentials blank.
 - Email: choose `NOTIFICATION_EMAIL_PROVIDER=SES|SMTP`, fill the matching `NOTIFICATION_SES_CREDENTIALS` or `NOTIFICATION_SMTP_CREDENTIALS`, and set `NOTIFICATION_EMAIL_SECRET_REF=env:NOTIFICATION_SES_CREDENTIALS` or `env:NOTIFICATION_SMTP_CREDENTIALS`. Configure the verified sender and public `APP_URL` too. The credential formats are documented beside the slots.
