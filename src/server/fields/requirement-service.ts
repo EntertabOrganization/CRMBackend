@@ -243,6 +243,7 @@ export class FieldRequirementService {
         dataType: descriptor.dataType,
         requirementCapable: descriptor.requirementCapable,
         conditionCapable: descriptor.conditionCapable,
+        editable: descriptor.editable,
         operators: fieldTypeRegistry.operatorsFor(descriptor.dataType),
         workspaceId: actor.workspaceId,
       }));

@@ -79,10 +79,12 @@ export function entityTypeFromParam(raw: string) {
   return entityType;
 }
 
-/** Field-schema routes also cover Activities, which register with the field engine like any other entity. */
+/** Field-schema routes also cover Activities, Estimates, Users and Products, which register with the field engine like any other entity. */
 export function fieldEntityTypeFromParam(raw: string) {
   const lower = raw.toLowerCase();
   if (lower === 'estimate' || lower === 'estimates') return 'ESTIMATE';
+  if (lower === 'user' || lower === 'users') return 'USER';
+  if (lower === 'product' || lower === 'products') return 'PRODUCT';
   if (lower === 'spa_item') throw badRequest('ENTITY_TYPE_NOT_FIELD_CAPABLE', 'Use the owning Smart Process schema endpoints.');
   if (lower === 'activity' || lower === 'activities') return 'ACTIVITY';
   return entityTypeFromParam(raw);
