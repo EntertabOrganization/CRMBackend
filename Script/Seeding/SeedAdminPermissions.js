@@ -79,8 +79,8 @@ async function seedDefaultWorkspaceRoles(prisma, workspaceId, permissions) {
 }
 
 async function seedAdminPermissions(prisma = new PrismaClient()) {
-  await seedPermissions(prisma);
   const { role, workspace } = await seedAdmin(prisma);
+  await seedPermissions(prisma);
 
   const permissions = await prisma.permission.findMany({
     where: {
