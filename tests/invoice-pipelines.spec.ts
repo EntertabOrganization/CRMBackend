@@ -17,6 +17,8 @@ async function fixture() {
     return { ownerType: "COMPANY" as const, ownerId, requisiteId: requisite.id };
   };
   const parties = { seller: party(seller.id, "Studio Seller"), buyer: party(buyer.id, "Client Buyer") };
+  requisites.addAddress(actor, parties.seller.requisiteId, { type: "LEGAL", countryCode: "EG", line1: "1 Studio Street" });
+  requisites.addBank(actor, parties.seller.requisiteId, { name: "Operating account", countryCode: "EG", accountNumber: "1234567890", currencyCode: "USD" });
   requisites.configureSeller(actor, { companyId: seller.id, isWorkspaceDefault: true });
   const deal = app.crm.createDeal(user, workspace.id, { title: "Website redesign", companyId: buyer.id, currencyCode: "USD" });
   const lines = [{ description: "Design", quantity: "2", unitPrice: "50" }];

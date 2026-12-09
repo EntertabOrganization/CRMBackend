@@ -10,7 +10,7 @@ async function commercialFixture() {
   const buyerReq=app.commercialPack.requisites.create(actor,'COMPANY',buyer.id,{presetId:preset.id,name:'Buyer legal',values:{legalName:'Buyer Legal LLC',taxId:'B-1'}});
   const sellerAddress=app.commercialPack.requisites.addAddress(actor,sellerReq.id,{type:'LEGAL',countryCode:'EG',line1:'Seller Street',isDefaultForType:true});
   const buyerAddress=app.commercialPack.requisites.addAddress(actor,buyerReq.id,{type:'BILLING',countryCode:'EG',line1:'Buyer Street',isDefaultForType:true});
-  const bank=app.commercialPack.requisites.addBank(actor,sellerReq.id,{name:'Primary',countryCode:'EG',currencyCode:'USD',accountNumber:'EG1234567890',isDefault:true});
+  const bank=app.commercialPack.requisites.addBank(actor,sellerReq.id,{name:'Primary',countryCode:'EG',currencyCode:'USD',accountNumber:'1234567890',isDefault:true});
   app.commercialPack.requisites.configureSeller(actor,{companyId:seller.id,isWorkspaceDefault:true,preferredRequisiteId:sellerReq.id,preferredBankAccountId:bank.id});
   const parties={buyer:{ownerType:'COMPANY' as const,ownerId:buyer.id,requisiteId:buyerReq.id,addressId:buyerAddress.id},seller:{ownerType:'COMPANY' as const,ownerId:seller.id,requisiteId:sellerReq.id,addressId:sellerAddress.id,bankAccountId:bank.id}};
   return {...fx,actor,seller,buyer,preset,sellerReq,buyerReq,bank,parties};
@@ -42,13 +42,13 @@ describe('TrueCRM commercial, capture and contact center implementation',()=>{
     await expectAppError(()=>f.app.commercialPack.requisites.create(tenantActor,'COMPANY',f.buyer.id,{presetId:f.preset.id,name:'cross',values:{legalName:'x',taxId:'x'}}),'CROSS_WORKSPACE_REFERENCE');
     const reader=await addMember(f.app,f.user,f.workspace.id,'reader',[['requisite.read','WORKSPACE']]); const readerActor=actorOf(f.app,reader.user,f.workspace.id);
     expect(f.app.commercialPack.requisites.get(readerActor,f.sellerReq.id).id).toBe(f.sellerReq.id);
-    await expectAppError(()=>f.app.commercialPack.requisites.listBanks(readerActor,f.sellerReq.id),'PERMISSION_DENIED');
+    await expectAppError(()=>f.app.commercialPack.requisites.listBanks(readerActor,f.sellerReq.id),'BANK_DATA_PERMISSION_DENIED');
     const snap=f.app.commercialPack.requisites.createSnapshot(f.actor,'SELLER',f.parties.seller);
     f.app.commercialPack.requisites.update(f.actor,f.sellerReq.id,{values:{legalName:'Changed Seller',taxId:'S-2'}});
-    f.app.commercialPack.requisites.updateBank(f.actor,f.sellerReq.id,f.bank.id,{accountNumber:'EG9999999999'});
-    const bankEditor=await addMember(f.app,f.user,f.workspace.id,'bank-editor',[['bank_data.update','WORKSPACE']]);const masked=f.app.commercialPack.requisites.updateBank(actorOf(f.app,bankEditor.user,f.workspace.id),f.sellerReq.id,f.bank.id,{accountNumber:'EG7777777777',swiftBic:'ABCDEFGH',routingData:{routingNumber:'SECRET-ROUTING'}});expect(masked.accountNumber).not.toBe('EG7777777777');expect(masked.swiftBic).toBeNull();expect(masked.routingData).toEqual({});
-    expect(snap.legalName).toBe('Seller Legal LLC'); expect((snap.bank as any).accountNumber).toBe('EG1234567890');
-    const audit=JSON.stringify(f.app.store.state.auditLogs);expect(audit).not.toContain('EG9999999999');expect(audit).not.toContain('ABCDEFGH');expect(audit).not.toContain('SECRET-ROUTING');
+    f.app.commercialPack.requisites.updateBank(f.actor,f.sellerReq.id,f.bank.id,{accountNumber:'9999999999'});
+    const bankEditor=await addMember(f.app,f.user,f.workspace.id,'bank-editor',[['bank_data.update','WORKSPACE']]);const masked=f.app.commercialPack.requisites.updateBank(actorOf(f.app,bankEditor.user,f.workspace.id),f.sellerReq.id,f.bank.id,{accountNumber:'7777777777',swiftBic:'CBEGEGCX',routingData:{routingNumber:'SECRET-ROUTING'}});expect(masked.accountNumber).not.toBe('7777777777');expect(masked.swiftBic).toBeNull();expect(masked.routingData).toEqual({});
+    expect(snap.legalName).toBe('Seller Legal LLC'); expect((snap.bank as any).accountNumber).toBe('1234567890');
+    const audit=JSON.stringify(f.app.store.state.auditLogs);expect(audit).not.toContain('9999999999');expect(audit).not.toContain('CBEGEGCX');expect(audit).not.toContain('SECRET-ROUTING');
   });
 
   it('keeps estimate revisions and issued invoice snapshots immutable with exact totals and idempotent conversion',async()=>{const f=await commercialFixture();

@@ -60,7 +60,7 @@ async function fixture() {
     name: "Bank",
     countryCode: "EG",
     currencyCode: "USD",
-    accountNumber: "EG12345678",
+    accountNumber: "12345678",
     isDefault: true,
   });
   f.app.commercialPack.requisites.configureSeller(actor, {
@@ -165,7 +165,7 @@ async function requisiteScenario(s: string) {
           f.sr.id,
           f.bank.id,
         ),
-      "PERMISSION_DENIED",
+      "BANK_DATA_PERMISSION_DENIED",
     );
     await expectAppError(
       () =>
@@ -175,7 +175,7 @@ async function requisiteScenario(s: string) {
           f.bank.id,
           { name: "Forbidden" },
         ),
-      "PERMISSION_DENIED",
+      "BANK_DATA_PERMISSION_DENIED",
     );
     return;
   }
@@ -189,7 +189,7 @@ async function requisiteScenario(s: string) {
           actorOf(f.app, m.user, f.workspace.id),
           f.sr.id,
         ),
-      "PERMISSION_DENIED",
+      "BANK_DATA_PERMISSION_DENIED",
     );
   }
   if (/cross|ownership|tenant/i.test(s)) {

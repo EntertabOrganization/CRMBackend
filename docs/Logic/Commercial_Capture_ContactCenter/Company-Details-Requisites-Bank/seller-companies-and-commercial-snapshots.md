@@ -109,6 +109,22 @@ Snapshot read follows commercial document permissions and sensitive-data policy.
 
 A rendered issued Invoice may legitimately contain bank details that were part of that document even if caller cannot browse unrelated current Bank Data. Do not expose extra master account data beyond snapshot/document scope.
 
+## API
+
+```text
+GET   /api/v1/seller-companies
+POST  /api/v1/seller-companies
+PATCH /api/v1/seller-companies/:id
+POST  /api/v1/seller-companies/:id/set-default
+POST  /api/v1/seller-companies/:id/deactivate
+GET   /api/v1/estimates/:id/party-snapshots?revision=:revisionNumber
+GET   /api/v1/invoices/:id/party-snapshots
+```
+
+Seller rows include `ready` and `missing` codes. Readiness requires an active company binding, an active default legal-entity requisite, and a billing or legal address and default bank account on the effective requisite. The preferred requisite and bank account must still be active in the same ownership chain. Sending an estimate or issuing an invoice with an incomplete seller returns `SELLER_NOT_READY`.
+
+The estimate snapshot route defaults to the latest revision with frozen parties. It accepts a revision number to retrieve earlier details. Both snapshot routes return a live-requisite change flag alongside the stored legal block.
+
 ## Events
 
 ```text

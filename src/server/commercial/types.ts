@@ -3,12 +3,17 @@ export type CommercialRole = 'BUYER' | 'SELLER';
 
 export type RequisitePreset = {
   id: string; workspaceId: string | null; countryCode: string; entityTypeCode: string; name: string;
-  active: boolean; version: number; fields: Array<{ code: string; label: string; type: string; required: boolean; protected?: boolean }>;
+  active: boolean; version: number;
+  fields: Array<{
+    code: string; label: string; type: string; required: boolean; protected?: boolean; multiple?: boolean;
+    helpText?: string;
+    validation?: { pattern?: string; hint?: string; normalize?: "COMPACT" | "UPPERCASE"; checksum?: "LUHN" };
+  }>;
 };
 export type Requisite = {
   id: string; workspaceId: string; ownerType: OwnerType; ownerId: string; presetId: string; name: string;
   countryCode: string; entityTypeCode: string; values: Record<string, unknown>; isDefault: boolean; active: boolean;
-  referenced: boolean; createdAt: Date; updatedAt: Date; version: number;
+  referenced: boolean; createdAt: Date; updatedAt: Date; version: number; presetVersion?: number;
 };
 export type RequisiteAddress = {
   id: string; workspaceId: string; requisiteId: string; type: 'LEGAL'|'REGISTERED'|'BILLING'|'SHIPPING'|'MAILING'|'OTHER';
@@ -17,9 +22,15 @@ export type RequisiteAddress = {
 };
 export type BankAccount = {
   id: string; workspaceId: string; requisiteId: string; name: string; countryCode: string; currencyCode?: string|null;
-  bankName?: string|null; accountHolderName?: string|null; accountNumber: string; swiftBic?: string|null;
+  bankName?: string|null; accountHolderName?: string|null; accountNumber: string; swiftBic?: string|null; accountKind?: "IBAN" | "LOCAL";
   routingData: Record<string, string>; isDefault: boolean; active: boolean; createdAt: Date; updatedAt: Date;
 };
+export type MaskedBankAccount = {
+  id: string; workspaceId?: string; requisiteId: string; name: string; countryCode: string | null; currencyCode?: string | null;
+  bankName?: string | null; accountHolderName?: string | null; accountNumber: string; swiftBic?: string | null; accountKind?: "IBAN" | "LOCAL";
+  routingData: Record<string, string>; isDefault: boolean; active: boolean; createdAt: Date; updatedAt: Date; canReveal: boolean;
+};
+export type BankAccountView = BankAccount | MaskedBankAccount;
 export type SellerCompanyBinding = {
   id: string; workspaceId: string; companyId: string; active: boolean; isWorkspaceDefault: boolean;
   contextKey?: string|null; priority: number; preferredRequisiteId?: string|null; preferredBankAccountId?: string|null;
@@ -29,6 +40,7 @@ export type CommercialSnapshot = {
   sourceRequisiteId: string; sourceBankAccountId?: string|null; countryCode: string; entityTypeCode: string;
   legalName: string; legalValues: Record<string, unknown>; address: Record<string, unknown>|null;
   bank: Record<string, unknown>|null; createdAt: Date; snapshotVersion: number;
+  sourceRequisiteVersion?: number; sourcePresetId?: string; sourcePresetVersion?: number; legalLabels?: Record<string, string>;
 };
 
 export type MoneyLine = {
@@ -46,7 +58,7 @@ export type EstimateRevision = {
 export type Estimate = {
   id: string; workspaceId: string; number?: string|null; subject: string; semanticStatus: EstimateStatus; stageId: string;
   pipelineId?: string|null; legacyStageId?: string|null;
-  customerContactId?: string|null; customerCompanyId?: string|null; dealId?: string|null; sellerCompanyId: string; currencyCode: string;
+  customerContactId?: string|null; customerCompanyId?: string|null; dealId?: string|null; sellerCompanyId: string; sellerBindingId?: string; currencyCode: string;
   currentRevisionNumber: number; acceptedRevisionNumber?: number|null; validUntil?: string|null; responsibleUserId?: string|null;
   sourceFormSubmissionId?: string|null; archived: boolean; version: number; revisions: EstimateRevision[];
 };
@@ -55,7 +67,7 @@ export type Invoice = {
   id: string; workspaceId: string; invoiceNumber?: string|null; semanticStatus: InvoiceStatus; sourceEstimateId?: string|null;
   pipelineId?: string|null; stageId?: string|null;
   sourceEstimateRevisionId?: string|null; dealId?: string|null; customerContactId?: string|null; customerCompanyId?: string|null;
-  sellerCompanyId: string; buyerSnapshotId?: string|null; sellerSnapshotId?: string|null; currencyCode: string; issueDate?: string|null;
+  sellerCompanyId: string; sellerBindingId?: string; buyerSnapshotId?: string|null; sellerSnapshotId?: string|null; currencyCode: string; issueDate?: string|null;
   dueDate?: string|null; subtotal: string; discountTotal: string; taxTotal: string; grandTotal: string; paidAmount: string;
   outstandingBalance: string; lines: MoneyLine[]; responsibleUserId?: string|null; voidReason?: string|null; issuedAt?: Date|null;
   voidedAt?: Date|null; archived: boolean; version: number;

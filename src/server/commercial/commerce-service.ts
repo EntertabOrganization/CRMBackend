@@ -261,8 +261,9 @@ export class CommerceService {
     this.pipelines.assertBillingCreateStage(actor.user, stage);
     const seller = this.requisites.resolveSeller(
       actor.workspaceId,
-      null,
+      pipeline.id,
       input.sellerCompanyId,
+      actor,
     );
     this.validateCustomer(actor.workspaceId, customerContactId, customerCompanyId);
     const lines = this.lines(
@@ -294,6 +295,7 @@ export class CommerceService {
       customerCompanyId: customerCompanyId ?? null,
       dealId: input.dealId ?? null,
       sellerCompanyId: seller.companyId,
+      sellerBindingId: seller.id,
       currencyCode: input.currencyCode.toUpperCase(),
       currentRevisionNumber: 1,
       acceptedRevisionNumber: null,
@@ -375,6 +377,19 @@ export class CommerceService {
     const estimate = this.estimate(actor.workspaceId, id);
     this.requireEstimateAction(actor, estimate, "estimate.read", "read");
     return { ...this.estimateView(actor, estimate), timeline: this.documentTimeline(estimate, "Estimate") };
+  }
+
+  estimatePartySnapshots(actor: ActorContext, id: string, revisionNumber?: number) {
+    const estimate = this.estimate(actor.workspaceId, id);
+    this.requireEstimateAction(actor, estimate, "estimate.read", "read");
+    const revision = revisionNumber === undefined
+      ? [...estimate.revisions].reverse().find(item => item.sellerSnapshotId || item.buyerSnapshotId)
+      : estimate.revisions.find(item => item.revisionNumber === revisionNumber);
+    return {
+      documentNumber: estimateNumber(estimate), revisionNumber: revision?.revisionNumber ?? null,
+      buyer: this.requisites.snapshotForDocument(actor.workspaceId, revision?.buyerSnapshotId),
+      seller: this.requisites.snapshotForDocument(actor.workspaceId, revision?.sellerSnapshotId),
+    };
   }
 
   listEstimates(actor: ActorContext, filters: {
@@ -565,6 +580,7 @@ export class CommerceService {
           "Only a draft/active Estimate revision can be sent.",
         );
       this.assertDocumentParties(e, parties);
+      const selling = this.requisites.selectSellerParty(actor, parties.seller, e.pipelineId, e.currencyCode, e.sellerBindingId);
       const buyer = this.requisites.createSnapshot(
         actor,
         "BUYER",
@@ -573,7 +589,7 @@ export class CommerceService {
       const seller = this.requisites.createSnapshot(
         actor,
         "SELLER",
-        parties.seller,
+        selling,
       );
       rev.buyerSnapshotId = buyer.id;
       rev.sellerSnapshotId = seller.id;
@@ -684,6 +700,7 @@ export class CommerceService {
       const invoice = this.createInvoiceInternal(actor, {
         ...input,
         sellerCompanyId: e.sellerCompanyId,
+        sellerBindingId: e.sellerBindingId,
         customerContactId: e.customerContactId,
         customerCompanyId: e.customerCompanyId,
         currencyCode: revision.currencyCode,
@@ -733,7 +750,8 @@ export class CommerceService {
       const deal = input.dealId ? this.documentDeal(actor.workspaceId, input.dealId) : null;
       const { customerContactId, customerCompanyId } = this.documentCustomer(actor.workspaceId, input, deal);
       this.validateCustomer(actor.workspaceId, customerContactId, customerCompanyId);
-      const seller = this.requisites.resolveSeller(actor.workspaceId, null, input.sellerCompanyId);
+      const { pipeline } = this.pipelines.invoicePlacement(actor.workspaceId, input.pipelineId, input.stageId);
+      const seller = this.requisites.resolveSeller(actor.workspaceId, pipeline.id, input.sellerCompanyId, actor);
       const currencyCode = input.currencyCode ?? deal?.currencyCode ?? "";
       const invoice = this.createInvoiceInternal(actor, {
         ...input,
@@ -741,6 +759,7 @@ export class CommerceService {
         customerCompanyId,
         currencyCode,
         sellerCompanyId: seller.companyId,
+        sellerBindingId: seller.id,
         lines: this.lines(actor.workspaceId, currencyCode, input.lines ?? []),
       });
       if (key) this.remember(actor, operation, key, input, { invoiceId: invoice.id });
@@ -771,6 +790,7 @@ export class CommerceService {
     actor: ActorContext,
     input: InvoicePlacement & {
       sellerCompanyId: string;
+      sellerBindingId?: string;
       customerContactId?: string | null;
       customerCompanyId?: string | null;
       currencyCode: string;
@@ -802,6 +822,7 @@ export class CommerceService {
       customerContactId: input.customerContactId ?? null,
       customerCompanyId: input.customerCompanyId ?? null,
       sellerCompanyId: input.sellerCompanyId,
+      sellerBindingId: input.sellerBindingId,
       buyerSnapshotId: null,
       sellerSnapshotId: null,
       currencyCode: input.currencyCode.toUpperCase(),
@@ -896,7 +917,17 @@ export class CommerceService {
   getInvoice(actor: ActorContext, id: string, now = new Date()) {
     const invoice = this.invoice(actor.workspaceId, id);
     this.requireInvoiceAction(actor, invoice, "invoice.read", "read");
-    return { ...this.invoiceView(invoice, now), timeline: this.documentTimeline(invoice, "Invoice") };
+    return { ...this.invoiceView(invoice, now, true), timeline: this.documentTimeline(invoice, "Invoice") };
+  }
+
+  invoicePartySnapshots(actor: ActorContext, id: string) {
+    const invoice = this.invoice(actor.workspaceId, id);
+    this.requireInvoiceAction(actor, invoice, "invoice.read", "read");
+    return {
+      documentNumber: invoice.invoiceNumber, revisionNumber: null,
+      buyer: this.requisites.snapshotForDocument(actor.workspaceId, invoice.buyerSnapshotId),
+      seller: this.requisites.snapshotForDocument(actor.workspaceId, invoice.sellerSnapshotId),
+    };
   }
 
   private documentTimeline(document: Estimate | Invoice, type: "Estimate" | "Invoice") {
@@ -938,14 +969,15 @@ export class CommerceService {
       this.pipelines.canViewRecordStage(actor.user, invoice);
   }
 
-  private invoiceView(invoice: Invoice, now: Date) {
+  private invoiceView(invoice: Invoice, now: Date, includeSettlement = false) {
     const { workspaceId } = invoice;
     const deal = this.store.state.crmDeals.find((item) => item.workspaceId === workspaceId && item.id === invoice.dealId && !item.isDeleted);
     const estimate = this.store.state.estimates.find((item) => item.workspaceId === workspaceId && item.id === invoice.sourceEstimateId);
     const stage = this.store.state.crmStages.find((item) => item.workspaceId === workspaceId && item.id === invoice.stageId && item.isActive);
     const snapshotOf = (id?: string | null) => {
-      const snapshot = this.store.state.commercialSnapshots.find((item) => item.workspaceId === workspaceId && item.id === id);
-      return snapshot ? { legalName: snapshot.legalName, address: snapshot.address, taxId: snapshot.legalValues.taxId ?? null } : null;
+      if (includeSettlement) return this.requisites.snapshotForDocument(workspaceId, id);
+      const frozen = this.store.state.commercialSnapshots.find(item => item.workspaceId === workspaceId && item.id === id);
+      return frozen ? { legalName: frozen.legalName, address: frozen.address, taxId: frozen.legalValues.vatNumber ?? frozen.legalValues.taxId ?? null } : null;
     };
     const buyerSnapshot = snapshotOf(invoice.buyerSnapshotId);
     const sellerSnapshot = snapshotOf(invoice.sellerSnapshotId);
@@ -1098,6 +1130,7 @@ export class CommerceService {
           "Invoice requires lines.",
         );
       this.assertDocumentParties(i, parties);
+      const selling = this.requisites.selectSellerParty(actor, parties.seller, i.pipelineId, i.currencyCode, i.sellerBindingId);
       const buyer = this.requisites.createSnapshot(
         actor,
         "BUYER",
@@ -1106,7 +1139,7 @@ export class CommerceService {
       const seller = this.requisites.createSnapshot(
         actor,
         "SELLER",
-        parties.seller,
+        selling,
       );
       const sequence = this.sequence(actor.workspaceId, i.sellerCompanyId);
       const number = `${sequence.prefix}${String(sequence.nextValue++).padStart(sequence.padding ?? 6, "0")}`;

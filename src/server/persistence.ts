@@ -1,8 +1,10 @@
 import { Prisma } from '@prisma/client';
 import type { PrismaClient } from '@prisma/client';
+import { isDeepStrictEqual } from 'node:util';
 import { canonicalDecimal } from './fields/decimal';
 import type { DbState } from './store';
 import { AppError } from './errors';
+import { decrypt, encrypt } from './suite/kernel';
 
 type Delegate = {
   findMany: (args?: unknown) => Promise<unknown[]>;
@@ -524,9 +526,78 @@ export async function hydrateState(client: PrismaClient | Prisma.TransactionClie
   const packed = await (client.commercialPackRecord as unknown as Delegate).findMany() as Array<{ collection:string; data:unknown }>;
   for (const key of PACK_COLLECTIONS) target[key as string] = [];
   for (const record of packed) {
-    if (PACK_COLLECTIONS.includes(record.collection as keyof DbState)) target[record.collection].push(reviveDates(record.data));
+    if (PACK_COLLECTIONS.includes(record.collection as keyof DbState)) target[record.collection].push(reviveDates(decodeCommercialBank(record.collection, record.data)));
   }
   return state;
+}
+
+function decodeCommercialBank(collection: string, value: unknown): unknown {
+  if (collection !== 'bankAccounts' && collection !== 'commercialSnapshots') return value;
+  const { protectedBank, ...row } = value as Record<string, unknown>;
+  if (typeof protectedBank !== 'string') return row;
+  const bank = JSON.parse(decrypt(protectedBank)!);
+  return collection === 'bankAccounts' ? { ...row, ...bank } : { ...row, bank };
+}
+
+function encodeCommercialBank(collection: string, value: string): Prisma.InputJsonValue {
+  const row = JSON.parse(value);
+  if (collection === 'bankAccounts') {
+    const { accountNumber, accountHolderName, swiftBic, routingData, ...metadata } = row;
+    return { ...metadata, protectedBank: encrypt(JSON.stringify({ accountNumber, accountHolderName, swiftBic, routingData })) };
+  }
+  if (collection === 'commercialSnapshots' && row.bank) {
+    const { bank, ...metadata } = row;
+    return { ...metadata, protectedBank: encrypt(JSON.stringify(bank)) };
+  }
+  return row;
+}
+
+const identityCollections = ['requisitePresets', 'requisites', 'requisiteAddresses', 'bankAccounts', 'sellerCompanyBindings'] as const;
+
+/** The state handler hydrates before the write transaction. Check its identity inputs after obtaining the
+ * workspace lock, so a concurrent default change or archive cannot silently invalidate a document issue. */
+async function guardCommercialIdentity(tx: Prisma.TransactionClient, before: DbState, after: DbState) {
+  const workspaces = new Set<string>();
+  for (const collection of [...identityCollections, 'commercialSnapshots'] as const) {
+    const oldRows = new Map(before[collection].map(row => [row.id, row]));
+    for (const row of after[collection]) {
+      if (row.workspaceId && !isDeepStrictEqual(oldRows.get(row.id), row)) workspaces.add(row.workspaceId);
+      oldRows.delete(row.id);
+    }
+    for (const row of oldRows.values()) if (row.workspaceId) workspaces.add(row.workspaceId);
+  }
+  for (const workspaceId of [...workspaces].sort()) {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${'commercial-identity:' + workspaceId}, 0))`;
+    const saved = await tx.commercialPackRecord.findMany({ where: { workspaceId, collection: { in: [...identityCollections] } } });
+    const expected = new Map(identityCollections.flatMap(key => before[key].filter(row => row.workspaceId === workspaceId)
+      .map(row => [row.id, JSON.parse(JSON.stringify(row))] as const)));
+    if (saved.length !== expected.size || saved.some(row => !isDeepStrictEqual(decodeCommercialBank(row.collection, row.data), expected.get(row.id)))) {
+      throw new AppError('CONCURRENCY_CONFLICT', 'Commercial identity details changed. Reload and try again.', 409);
+    }
+  }
+}
+
+function acquiresCommercialDefault(row: { active?: boolean; isDefault?: boolean; isDefaultForType?: boolean; isWorkspaceDefault?: boolean }) {
+  return Number(Boolean(row.active && (row.isDefault || row.isDefaultForType || row.isWorkspaceDefault)));
+}
+
+async function releaseMovedCommercialDefaults(tx: Prisma.TransactionClient, before: DbState, after: DbState) {
+  const addresses = new Map(before.requisiteAddresses.map(row => [row.id, row]));
+  for (const row of after.requisiteAddresses) {
+    const old = addresses.get(row.id);
+    if (old?.active && old.isDefaultForType && row.active && row.isDefaultForType && old.type !== row.type) {
+      await tx.$executeRaw`UPDATE commercial_pack_records SET data = jsonb_set(data, '{isDefaultForType}', 'false'::jsonb)
+        WHERE id = ${row.id}::uuid AND workspace_id = ${row.workspaceId}::uuid AND collection = 'requisiteAddresses'`;
+    }
+  }
+  const banks = new Map(before.bankAccounts.map(row => [row.id, row]));
+  for (const row of after.bankAccounts) {
+    const old = banks.get(row.id);
+    if (old?.active && old.isDefault && row.active && row.isDefault && (old.currencyCode ?? null) !== (row.currencyCode ?? null)) {
+      await tx.$executeRaw`UPDATE commercial_pack_records SET data = jsonb_set(data, '{isDefault}', 'false'::jsonb)
+        WHERE id = ${row.id}::uuid AND workspace_id = ${row.workspaceId}::uuid AND collection = 'bankAccounts'`;
+    }
+  }
 }
 
 function reviveDates(value: unknown, key = ''): unknown {
@@ -663,21 +734,26 @@ export async function persistStateInTransaction(tx: Prisma.TransactionClient,bef
       }
 
       const packDelegate = tx.commercialPackRecord;
+      await guardCommercialIdentity(tx, before, after);
+      await releaseMovedCommercialDefaults(tx, before, after);
       for (const key of PACK_COLLECTIONS) {
         const beforeById = new Map((before[key] as unknown as Array<{id:string}>).map(row=>[row.id,row]));
-        const afterRows = after[key] as unknown as Array<{id:string;workspaceId?:string|null}>;
-        for (const row of afterRows) {
+        const afterRows = after[key] as unknown as Array<{id:string;workspaceId?:string|null;active?:boolean;isDefault?:boolean;isDefaultForType?:boolean;isWorkspaceDefault?:boolean}>;
+        const ordered = key === 'requisites' || key === 'requisiteAddresses' || key === 'bankAccounts' || key === 'sellerCompanyBindings'
+          ? [...afterRows].sort((a, b) => acquiresCommercialDefault(a) - acquiresCommercialDefault(b))
+          : afterRows;
+        for (const row of ordered) {
           const previous = beforeById.get(row.id);
           const serialized = JSON.stringify(row);
           if (previous && JSON.stringify(previous) === serialized) continue;
-          const data = JSON.parse(serialized) as Prisma.InputJsonValue;
-          if (key === 'estimates' && previous) {
-            // Estimate lifecycle changes and lazy placement must not overwrite concurrent revisions.
+          const data = encodeCommercialBank(key, serialized);
+          if ((key === 'estimates' || key === 'invoices' || key === 'invoiceSequences') && previous) {
+            // Lifecycle changes and sequence allocation must not overwrite a concurrent write.
             const result = await packDelegate.updateMany({
               where: { id: row.id, workspaceId: row.workspaceId, collection: key, data: { equals: JSON.parse(JSON.stringify(previous)) } },
               data: { data },
             });
-            if (!result.count) throw new AppError('CRM_VERSION_CONFLICT', 'The estimate changed. Reload it and try again.', 409);
+            if (!result.count) throw new AppError('CRM_VERSION_CONFLICT', 'The document or invoice number changed. Reload and try again.', 409);
             continue;
           }
           await packDelegate.upsert({ where:{id:row.id}, create:{id:row.id,workspaceId:row.workspaceId??null,collection:String(key),data}, update:{workspaceId:row.workspaceId??null,collection:String(key),data} });

@@ -69,6 +69,10 @@ POST /api/v1/requisites/:id/bank-accounts/:bankId/archive
 POST /api/v1/requisites/:id/bank-accounts/:bankId/restore
 ```
 
+Pass `masked=true` on the list route for the requisite record view. Viewers with `bank_data.view` receive a masked identifier and can use the single-account route to reveal it. Requisite readers without the bank permission receive opaque account references and lifecycle status. No bank values are included in this response.
+
+Send both local account numbers and IBANs in `accountNumber`. Set `accountKind` to `LOCAL` or `IBAN` when the format is known. Unsupplied account kinds are inferred from the identifier.
+
 ## Audit and privacy
 
 Audit create/update/default/archive/restore. If read-access auditing is configured, log that Bank Data was viewed without copying full account values into audit.

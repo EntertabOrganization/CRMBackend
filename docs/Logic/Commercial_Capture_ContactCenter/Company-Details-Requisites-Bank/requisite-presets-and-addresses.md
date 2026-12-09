@@ -96,6 +96,7 @@ Country/preset may define additional structured fields.
 
 ```text
 GET/POST/PATCH /api/v1/requisite-presets...
+GET  /api/v1/requisite-presets/rules
 GET  /api/v1/requisites/:id/addresses
 POST /api/v1/requisites/:id/addresses
 PATCH /api/v1/requisites/:id/addresses/:addressId
@@ -104,6 +105,8 @@ POST /api/v1/requisites/:id/addresses/:addressId/archive
 ```
 
 Preset administration uses appropriate configuration/admin permission.
+
+The rules endpoint supplies country and currency codes, registered IBAN lengths, and postal format hints. Validation errors include `details.fields` entries with `field`, `code`, and `message`.
 
 ## Acceptance criteria
 

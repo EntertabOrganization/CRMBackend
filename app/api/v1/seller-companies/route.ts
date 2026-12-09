@@ -1,6 +1,6 @@
 import { NextRequest } from 'next/server';
 import { appContext } from '@/src/server/app-context';
-import { readJson } from '@/src/server/request';
+import { readRequisiteInput } from '@/src/server/commercial/requisite-request';
 import { route } from '@/src/server/response';
 import { requireWorkspaceContext } from '@/src/server/route-helpers';
 
@@ -15,6 +15,6 @@ export async function GET(request: NextRequest) {
 export async function POST(request: NextRequest) {
   return route(async () => {
     const { actor } = await requireWorkspaceContext(request);
-    return appContext.commercialPack.requisites.configureSeller(actor, await readJson(request));
+    return appContext.commercialPack.requisites.configureSeller(actor, await readRequisiteInput(request));
   });
 }

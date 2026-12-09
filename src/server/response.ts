@@ -58,6 +58,7 @@ function translatePersistError(error: unknown): unknown {
   const candidate = error as { code?: string; meta?: { target?: unknown }; message?: string } | null;
   const collab = translateCollaborationPersistError(candidate);
   if (collab) return collab;
+  if (candidate?.message?.includes('COMMERCIAL_SNAPSHOT_IMMUTABLE')) return new AppError('COMMERCIAL_SNAPSHOT_IMMUTABLE', 'Frozen commercial snapshots cannot be changed.', 409);
   if (candidate?.code === 'P2034' || /deadlock detected/.test(candidate?.message ?? '')) return new AppError('CONCURRENCY_CONFLICT', 'A concurrent change requires retrying this request.', 409);
   if (candidate?.code === 'P2003') return new AppError('RECORD_IN_USE', 'Other records still use this item. Remove or reassign them first.', 409);
   if (candidate?.code === 'P2002') {
