@@ -45,6 +45,7 @@ export type EstimateRevision = {
 };
 export type Estimate = {
   id: string; workspaceId: string; number?: string|null; subject: string; semanticStatus: EstimateStatus; stageId: string;
+  pipelineId?: string|null; legacyStageId?: string|null;
   customerContactId?: string|null; customerCompanyId?: string|null; dealId?: string|null; sellerCompanyId: string; currencyCode: string;
   currentRevisionNumber: number; acceptedRevisionNumber?: number|null; validUntil?: string|null; responsibleUserId?: string|null;
   sourceFormSubmissionId?: string|null; archived: boolean; version: number; revisions: EstimateRevision[];
@@ -90,7 +91,7 @@ export type FormVersion = { id:string; workspaceId:string; formId:string; versio
 export type CrmForm = { id:string; workspaceId:string; name:string; description?:string|null; publicKey:string; mode:FormMode; accessMode:FormAccessMode; status:'DRAFT'|'PUBLISHED'|'UNPUBLISHED'|'ARCHIVED'; currentDraftVersionId?:string|null; publishedVersionId?:string|null; successAction:'MESSAGE'|'REDIRECT'; successMessage?:string|null; redirectUrl?:string|null; branding?:FormBranding; limitOneResponsePerEmail?:boolean; previewLanguage?:'en'|'ar'; restrictedTokenHash?:string|null; restrictedTokenExpiresAt?:Date|null; spamPolicy?:{adapterKey:string;config:Record<string,unknown>}|null; responsibleUserId?:string|null; createdAt?:Date; updatedAt?:Date };
 export type FormSubmission = { id:string; workspaceId:string; formId:string; formVersionId:string; submissionState:'DRAFT'|'SUBMITTED'; processingStatus:'NOT_REQUIRED'|'PENDING'|'PROCESSING'|'SUCCEEDED'|'PARTIALLY_FAILED'|'FAILED'; respondentEmail?:string|null; values:Record<string,unknown>; consentEvidence:Array<Record<string,unknown>>; attribution?:Record<string,string>; fileIds:string[]; idempotencyKey?:string|null; requestHash?:string|null; submittedAt?:Date|null; resumeTokenHash?:string|null; resumeExpiresAt?:Date|null; stepOutcomes:Record<string,{status:string;error?:string}> };
 export type FormEntityBinding = { id:string; workspaceId:string; submissionId:string; recipeStepKey:string; entityType:string; entityId:string; action:'CREATED'|'MATCHED'|'UPDATED'|'MERGED'; createdAt:Date };
-export type FormUpload = { id:string; workspaceId:string; formId:string; fieldKey?:string|null; status:'UPLOADING'|'QUARANTINED'|'CLEAN'|'INFECTED'|'FAILED'; mimeType:string; size:number; ownerTokenHash:string; expiresAt:Date; storageReference?:string|null };
+export type FormUpload = { id:string; workspaceId:string; formId:string; fieldKey?:string|null; status:'UPLOADING'|'QUARANTINED'|'CLEAN'|'INFECTED'|'FAILED'; mimeType:string; size:number; originalName?:string|null; contentStored?:boolean; ownerTokenHash:string; expiresAt:Date; storageReference?:string|null };
 
 export type Channel = { id:string; workspaceId:string; name:string; type:string; active:boolean; serviceUserId?:string|null; unknownCustomerPolicy:'CREATE_CONTACT'|'CREATE_LEAD'|'KEEP_UNLINKED'|'REQUIRE_AGENT_CONFIRMATION' };
 export type ChannelConnection = { id:string; workspaceId:string; channelId:string; providerKey:string; channelType:string; status:'DISCONNECTED'|'CONNECTING'|'ACTIVE'|'DEGRADED'|'DISABLED'|'ERROR'; externalAccountId?:string|null; capabilities:string[]; secretReference?:string|null };

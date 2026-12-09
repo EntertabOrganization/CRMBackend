@@ -34,6 +34,7 @@ type Access = {
   scopeFor?(actor: ActorContext, key: string): unknown;
   crmRecord(workspaceId: string, type: string, id: string): any;
   isActiveMember(workspaceId: string, userId: string): boolean;
+  canAccessCrmRecord?(actor: ActorContext, entityType: string, id: string, action: "read" | "update"): boolean;
 };
 type LineInput = {
   productId?: string | null;
@@ -180,7 +181,7 @@ export class CommerceService {
         this.store.state.estimates.some(
           (x) =>
             x.workspaceId === actor.workspaceId &&
-            x.stageId === stage.id &&
+            (x.legacyStageId ?? x.stageId) === stage.id &&
             !x.archived,
         )
       )
@@ -212,7 +213,8 @@ export class CommerceService {
     actor: ActorContext,
     input: {
       subject: string;
-      stageId: string;
+      stageId?: string;
+      pipelineId?: string;
       sellerCompanyId?: string;
       customerContactId?: string | null;
       customerCompanyId?: string | null;
@@ -241,12 +243,22 @@ export class CommerceService {
         "ESTIMATE_REQUIRED_DATA_MISSING",
         "validUntil must be a date.",
       );
-    const stage = this.resolveEstimateStage(actor.workspaceId, input.stageId);
-    if (!["DRAFT", "ACTIVE"].includes(stage.semanticStatus))
+    const legacy = input.stageId && !input.pipelineId && !this.store.state.crmStages.some(
+      (stage) => stage.workspaceId === actor.workspaceId && stage.id === input.stageId,
+    ) ? this.resolveEstimateStage(actor.workspaceId, input.stageId) : undefined;
+    const semanticStatus = legacy?.semanticStatus ?? "DRAFT";
+    if (!["DRAFT", "ACTIVE"].includes(semanticStatus))
       throw badRequest(
         "ESTIMATE_STAGE_INVALID",
         "New Estimate must begin in a draft or active stage.",
       );
+    const { pipeline, stage: initialStage } = this.pipelines.estimatePlacement(
+      actor.workspaceId, input.pipelineId, legacy ? undefined : input.stageId,
+    );
+    const stage = legacy ? this.pipelines.estimateLifecycleStage(pipeline.id, semanticStatus) : initialStage;
+    const responsibleUserId = input.responsibleUserId ?? actor.user.id;
+    assertPipelineAccess(this.store, actor.user.id, actor.workspaceId, pipeline.id, responsibleUserId, "create");
+    this.pipelines.assertBillingCreateStage(actor.user, stage);
     const seller = this.requisites.resolveSeller(
       actor.workspaceId,
       null,
@@ -274,8 +286,10 @@ export class CommerceService {
       workspaceId: actor.workspaceId,
       number: null,
       subject: this.support.text(input.subject, "subject"),
-      semanticStatus: stage.semanticStatus,
+      semanticStatus,
+      pipelineId: pipeline.id,
       stageId: stage.id,
+      legacyStageId: legacy?.id ?? null,
       customerContactId: customerContactId ?? null,
       customerCompanyId: customerCompanyId ?? null,
       dealId: input.dealId ?? null,
@@ -284,7 +298,7 @@ export class CommerceService {
       currentRevisionNumber: 1,
       acceptedRevisionNumber: null,
       validUntil: input.validUntil ?? null,
-      responsibleUserId: input.responsibleUserId ?? actor.user.id,
+      responsibleUserId,
       sourceFormSubmissionId: null,
       archived: false,
       version: 1,
@@ -305,18 +319,139 @@ export class CommerceService {
     });
     return row;
   }
+  estimateFromDealDefaults(actor: ActorContext, dealId: string) {
+    this.support.require(actor, "estimate.create");
+    const deal = this.documentDeal(actor.workspaceId, dealId);
+    if (!this.access.canAccessCrmRecord?.(actor, "DEAL", deal.id, "read") ||
+        !this.pipelines.canViewRecordStage(actor.user, deal)) {
+      throw forbidden("Read access to the linked deal is required.");
+    }
+    const rows = this.store.state.commercialProductRows
+      .filter((row) => row.workspaceId === actor.workspaceId && row.ownerType === "DEAL" && row.ownerId === deal.id)
+      .sort((a, b) => a.sortOrder - b.sortOrder || a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id));
+    const lines: LineInput[] = rows.map((row) => ({
+      productId: row.productId,
+      description: row.nameSnapshot,
+      quantity: row.quantity,
+      unitCode: row.unitCodeSnapshot,
+      unitPrice: row.unitPrice,
+      discountType: row.discountType === "AMOUNT" ? "FIXED" : row.discountType,
+      discountValue: row.discountValue,
+      taxRate: row.taxable ? row.taxRate : "0",
+      taxCode: row.taxCodeSnapshot,
+      taxIncluded: row.taxable && row.taxIncluded,
+      sortOrder: row.sortOrder,
+    }));
+    return {
+      subject: `Estimate for ${deal.title}`,
+      dealId: deal.id,
+      ...this.documentCustomer(actor.workspaceId, {}, deal),
+      currencyCode: rows[0]?.currency ?? deal.currencyCode ?? "USD",
+      responsibleUserId: deal.responsibleUserId,
+      lines,
+    };
+  }
+
+  createEstimateFromDeal(actor: ActorContext, dealId: string, input: {
+    validUntil?: string | null; lines?: LineInput[]; idempotencyKey?: string;
+  }) {
+    return this.store.atomicSync(() => {
+      const defaults = this.estimateFromDealDefaults(actor, dealId);
+      const operation = `estimate.create-from-deal:${dealId}`;
+      const key = input.idempotencyKey;
+      const existing = key ? this.idempotent(actor, operation, key, input) : null;
+      if (existing) return this.estimate(actor.workspaceId, String(existing.estimateId));
+      const estimate = this.createEstimate(actor, {
+        ...defaults,
+        validUntil: input.validUntil,
+        lines: input.lines ?? defaults.lines,
+      });
+      if (key) this.remember(actor, operation, key, input, { estimateId: estimate.id });
+      return estimate;
+    });
+  }
+
   getEstimate(actor: ActorContext, id: string) {
-    const e = this.estimate(actor.workspaceId, id);
-    this.support.requireRecord(actor, "estimate.read", e.responsibleUserId);
-    return e;
+    const estimate = this.estimate(actor.workspaceId, id);
+    this.requireEstimateAction(actor, estimate, "estimate.read", "read");
+    return { ...this.estimateView(actor, estimate), timeline: this.documentTimeline(estimate, "Estimate") };
   }
-  listEstimates(actor: ActorContext) {
-    return this.store.state.estimates.filter(
-      (x) =>
-        x.workspaceId === actor.workspaceId &&
-        this.support.canReadRecord(actor, "estimate.read", x.responsibleUserId),
-    );
+
+  listEstimates(actor: ActorContext, filters: {
+    dealId?: string; pipelineId?: string; stageId?: string; status?: string; q?: string;
+  } = {}) {
+    this.support.require(actor, "estimate.read");
+    this.pipelines.ensureEstimatePipeline(actor.workspaceId);
+    const query = filters.q?.trim().toLowerCase();
+    return this.store.state.estimates
+      .filter((estimate) => estimate.workspaceId === actor.workspaceId &&
+        (!filters.dealId || estimate.dealId === filters.dealId) &&
+        (!filters.status || estimate.semanticStatus === filters.status) &&
+        this.support.canReadRecord(actor, "estimate.read", estimate.responsibleUserId))
+      .filter((estimate) => {
+        this.pipelines.ensureEstimatePlacement(estimate);
+        return (!filters.pipelineId || estimate.pipelineId === filters.pipelineId) &&
+          (!filters.stageId || estimate.stageId === filters.stageId || estimate.legacyStageId === filters.stageId) &&
+          canAccessPipeline(this.store, actor.user.id, actor.workspaceId, estimate.pipelineId, estimate.responsibleUserId, "read") &&
+          this.pipelines.canViewRecordStage(actor.user, estimate);
+      })
+      .map((estimate) => this.estimateView(actor, estimate))
+      .filter((estimate) => !query || [estimate.subject, estimate.number, estimate.deal?.title, estimate.customerName]
+        .some((value) => value?.toLowerCase().includes(query)));
   }
+
+  estimateView(actor: ActorContext, estimate: Estimate) {
+    this.pipelines.ensureEstimatePlacement(estimate);
+    const { workspaceId } = estimate;
+    const stage = this.store.state.crmStages.find((row) => row.workspaceId === workspaceId && row.id === estimate.stageId);
+    const deal = this.store.state.crmDeals.find((row) => row.workspaceId === workspaceId && row.id === estimate.dealId && !row.isDeleted);
+    const company = this.store.state.crmCompanies.find((row) => row.workspaceId === workspaceId && row.id === estimate.customerCompanyId);
+    const contact = this.store.state.crmContacts.find((row) => row.workspaceId === workspaceId && row.id === estimate.customerContactId);
+    const { subtotal, discountTotal, grandTotal, taxTotal } = this.currentRevision(estimate);
+    const invoices = this.access.scopeFor?.(actor, "invoice.read") ? this.store.state.invoices
+      .filter((invoice) => invoice.workspaceId === workspaceId && invoice.sourceEstimateId === estimate.id && this.canReadInvoice(actor, invoice))
+      .map((invoice) => ({ id: invoice.id, invoiceNumber: invoice.invoiceNumber ?? null })) : [];
+    return {
+      ...estimate,
+      number: estimateNumber(estimate),
+      deal: deal ? { id: deal.id, title: deal.title } : null,
+      customerName: company?.name ?? contact?.displayName ?? null,
+      stage: stage ?? null,
+      subtotal, discountTotal, taxTotal, grandTotal,
+      invoices,
+    };
+  }
+
+  moveEstimateStage(actor: ActorContext, id: string, input: { stageId: string; pipelineId?: string; expectedVersion?: number }) {
+    return this.store.atomicSync(() => {
+      const estimate = this.estimate(actor.workspaceId, id);
+      this.requireEstimateAction(actor, estimate, "estimate.transition", "transition");
+      if (estimate.archived) throw conflict("ESTIMATE_STATE_INVALID", "Restore the estimate before moving it.");
+      if (input.expectedVersion !== undefined && input.expectedVersion !== estimate.version) {
+        throw conflict("CRM_VERSION_CONFLICT", "The estimate changed. Reload it and try again.");
+      }
+      this.pipelines.moveEstimateStage(actor.user, estimate, input.stageId, input.pipelineId);
+      return this.estimateView(actor, estimate);
+    });
+  }
+
+  canAccessEstimateRecord(actor: ActorContext, id: string, action: "read" | "update") {
+    const estimate = this.findEstimate(actor.workspaceId, id);
+    const permission = `estimate.${action}`;
+    if (!estimate || !this.access.scopeFor?.(actor, permission) ||
+        !this.support.canReadRecord(actor, permission, estimate.responsibleUserId)) return false;
+    this.pipelines.ensureEstimatePlacement(estimate);
+    return canAccessPipeline(this.store, actor.user.id, actor.workspaceId, estimate.pipelineId, estimate.responsibleUserId, action) &&
+      this.pipelines.canViewRecordStage(actor.user, estimate);
+  }
+
+  private requireEstimateAction(actor: ActorContext, estimate: Estimate, permission: string, action: PipelineAction) {
+    this.support.requireRecord(actor, permission, estimate.responsibleUserId);
+    this.pipelines.ensureEstimatePlacement(estimate);
+    assertPipelineAccess(this.store, actor.user.id, actor.workspaceId, estimate.pipelineId, estimate.responsibleUserId, action);
+    if (!this.pipelines.canViewRecordStage(actor.user, estimate)) throw forbidden("Estimate stage access is required.");
+  }
+
   updateEstimate(
     actor: ActorContext,
     id: string,
@@ -329,7 +464,12 @@ export class CommerceService {
     },
   ) {
     const e = this.estimate(actor.workspaceId, id);
-    this.support.requireRecord(actor, "estimate.update", e.responsibleUserId);
+    this.requireEstimateAction(actor, e, "estimate.update", "update");
+    const legacy = input.stageId ? this.resolveEstimateStage(actor.workspaceId, input.stageId) : undefined;
+    if (legacy && (!["DRAFT", "ACTIVE"].includes(legacy.semanticStatus) ||
+        !["DRAFT", "ACTIVE"].includes(e.semanticStatus))) {
+      throw conflict("ESTIMATE_STATE_INVALID", "Estimate cannot transition to the requested stage.");
+    }
     const prepared = this.fields?.validateWrite({ actor, entityType: "ESTIMATE", entityId: id, isCreate: false, supplied: input.customFields,
       systemState: { subject: input.subject ?? e.subject, currencyCode: e.currencyCode, validUntil: input.validUntil === undefined ? e.validUntil : input.validUntil } });
     let rev = this.currentRevision(e);
@@ -360,20 +500,10 @@ export class CommerceService {
         );
       e.validUntil = input.validUntil;
     }
-    if (input.stageId) {
-      const stage = this.resolveEstimateStage(actor.workspaceId, input.stageId);
-      if (
-        !["DRAFT", "ACTIVE"].includes(stage.semanticStatus) ||
-        ["ACCEPTED", "DECLINED", "EXPIRED", "CONVERTED"].includes(
-          e.semanticStatus,
-        )
-      )
-        throw conflict(
-          "ESTIMATE_STATE_INVALID",
-          "Estimate cannot transition to the requested stage.",
-        );
-      e.stageId = stage.id;
-      e.semanticStatus = stage.semanticStatus;
+    if (legacy) {
+      const stage = this.pipelines.estimateLifecycleStage(e.pipelineId!, legacy.semanticStatus);
+      this.pipelines.moveEstimateStage(actor.user, e, stage.id);
+      e.legacyStageId = legacy.id;
     }
     if (input.lines) {
       rev.lines = this.lines(actor.workspaceId, e.currencyCode, input.lines);
@@ -403,8 +533,8 @@ export class CommerceService {
       const revision = this.currentRevision(estimate);
       if (revision.status === "SENT" || revision.status === "DRAFT")
         revision.status = "EXPIRED";
+      this.support.auditService.write({ workspaceId: estimate.workspaceId, action: "ESTIMATE.EXPIRED", entityType: "Estimate", entityId: estimate.id });
       this.setEstimateSemantic(estimate, "EXPIRED");
-      estimate.version++;
       this.support.serviceEvent(
         estimate.workspaceId,
         "ESTIMATE_EXPIRED",
@@ -424,7 +554,7 @@ export class CommerceService {
   ) {
     return this.store.atomicSync(() => {
       const e = this.estimate(actor.workspaceId, id);
-      this.support.requireRecord(actor, "estimate.send", e.responsibleUserId);
+      this.requireEstimateAction(actor, e, "estimate.send", "update");
       const rev = this.currentRevision(e);
       if (
         rev.status !== "DRAFT" ||
@@ -449,7 +579,7 @@ export class CommerceService {
       rev.sellerSnapshotId = seller.id;
       rev.status = "SENT";
       rev.sentAt = new Date();
-      this.setEstimateSemantic(e, "ACTIVE");
+      this.setEstimateSemantic(e, "ACTIVE", actor.user.id);
       this.support.audit(actor, "ESTIMATE.SENT", "Estimate", e.id, null, {
         revisionNumber: rev.revisionNumber,
         total: rev.grandTotal,
@@ -463,7 +593,7 @@ export class CommerceService {
   }
   acceptEstimate(actor: ActorContext, id: string, revisionNumber: number) {
     const e = this.estimate(actor.workspaceId, id);
-    this.support.requireRecord(actor, "estimate.accept", e.responsibleUserId);
+    this.requireEstimateAction(actor, e, "estimate.accept", "update");
     const r = e.revisions.find((x) => x.revisionNumber === revisionNumber);
     if (!r || r !== this.currentRevision(e))
       throw conflict(
@@ -478,7 +608,7 @@ export class CommerceService {
     r.status = "ACCEPTED";
     r.acceptedAt = new Date();
     e.acceptedRevisionNumber = revisionNumber;
-    this.setEstimateSemantic(e, "ACCEPTED");
+    this.setEstimateSemantic(e, "ACCEPTED", actor.user.id);
     this.support.audit(actor, "ESTIMATE.ACCEPTED", "Estimate", e.id, null, {
       revisionNumber,
     });
@@ -489,7 +619,7 @@ export class CommerceService {
   }
   declineEstimate(actor: ActorContext, id: string, revisionNumber: number) {
     const e = this.estimate(actor.workspaceId, id);
-    this.support.requireRecord(actor, "estimate.decline", e.responsibleUserId);
+    this.requireEstimateAction(actor, e, "estimate.decline", "update");
     const r = e.revisions.find((x) => x.revisionNumber === revisionNumber);
     if (!r || r !== this.currentRevision(e))
       throw conflict(
@@ -503,7 +633,7 @@ export class CommerceService {
       );
     r.status = "DECLINED";
     r.declinedAt = new Date();
-    this.setEstimateSemantic(e, "DECLINED");
+    this.setEstimateSemantic(e, "DECLINED", actor.user.id);
     this.support.audit(actor, "ESTIMATE.DECLINED", "Estimate", e.id, null, {
       revisionNumber,
     });
@@ -514,7 +644,7 @@ export class CommerceService {
   }
   archiveEstimate(actor: ActorContext, id: string) {
     const e = this.estimate(actor.workspaceId, id);
-    this.support.requireRecord(actor, "estimate.archive", e.responsibleUserId);
+    this.requireEstimateAction(actor, e, "estimate.archive", "delete");
     e.archived = true;
     this.support.audit(actor, "ESTIMATE.ARCHIVED", "Estimate", e.id);
     this.support.event(actor, "ESTIMATE_ARCHIVED", "ESTIMATE", e.id);
@@ -522,7 +652,7 @@ export class CommerceService {
   }
   restoreEstimate(actor: ActorContext, id: string) {
     const e = this.estimate(actor.workspaceId, id);
-    this.support.requireRecord(actor, "estimate.restore", e.responsibleUserId);
+    this.requireEstimateAction(actor, e, "estimate.restore", "update");
     e.archived = false;
     this.support.audit(actor, "ESTIMATE.RESTORED", "Estimate", e.id);
     this.support.event(actor, "ESTIMATE_RESTORED", "ESTIMATE", e.id);
@@ -535,7 +665,7 @@ export class CommerceService {
   ) {
     return this.store.atomicSync(() => {
       const e = this.estimate(actor.workspaceId, id);
-      this.support.requireRecord(actor, "estimate.convert", e.responsibleUserId);
+      this.requireEstimateAction(actor, e, "estimate.convert", "convert");
       this.support.require(actor, "invoice.create");
       const operation = "estimate.convert:" + e.id;
       const key = input.idempotencyKey;
@@ -563,8 +693,7 @@ export class CommerceService {
         sourceEstimateRevisionId: revision.id,
         dealId,
       });
-      this.setEstimateSemantic(e, "CONVERTED");
-      e.version++;
+      this.setEstimateSemantic(e, "CONVERTED", actor.user.id);
       if (key) this.remember(actor, operation, key, input, { invoiceId: invoice.id });
       const changes = { revisionNumber: revision.revisionNumber, invoiceId: invoice.id };
       this.support.audit(actor, "ESTIMATE.INVOICE_CREATED", "Estimate", e.id, null, changes);
@@ -657,7 +786,7 @@ export class CommerceService {
     const responsibleUserId = input.responsibleUserId ?? actor.user.id;
     const { pipeline, stage } = this.pipelines.invoicePlacement(actor.workspaceId, input.pipelineId, input.stageId);
     assertPipelineAccess(this.store, actor.user.id, actor.workspaceId, pipeline.id, responsibleUserId, "create");
-    this.pipelines.assertInvoiceCreateStage(actor.user, stage);
+    this.pipelines.assertBillingCreateStage(actor.user, stage);
     const totals = input.totals ?? this.totals(input.lines);
     this.validateInvoiceDate(input.dueDate, "dueDate");
     const row: Invoice = {
@@ -761,13 +890,25 @@ export class CommerceService {
     this.support.requireRecord(actor, permission, invoice.responsibleUserId);
     this.pipelines.ensureInvoicePlacement(invoice);
     assertPipelineAccess(this.store, actor.user.id, actor.workspaceId, invoice.pipelineId, invoice.responsibleUserId, action);
-    if (!this.pipelines.canViewInvoiceStage(actor.user, invoice)) throw forbidden("Invoice stage access is required.");
+    if (!this.pipelines.canViewRecordStage(actor.user, invoice)) throw forbidden("Invoice stage access is required.");
   }
 
   getInvoice(actor: ActorContext, id: string, now = new Date()) {
     const invoice = this.invoice(actor.workspaceId, id);
     this.requireInvoiceAction(actor, invoice, "invoice.read", "read");
-    return this.invoiceView(invoice, now);
+    return { ...this.invoiceView(invoice, now), timeline: this.documentTimeline(invoice, "Invoice") };
+  }
+
+  private documentTimeline(document: Estimate | Invoice, type: "Estimate" | "Invoice") {
+    return this.store.state.auditLogs
+      .filter((entry) => entry.workspaceId === document.workspaceId && entry.entityType === type && entry.entityId === document.id)
+      .sort((a, b) => b.occurredAt.getTime() - a.occurredAt.getTime())
+      .slice(0, 50)
+      .map(({ id, action, actorUserId, occurredAt, afterData }) => {
+        const stageId = (afterData as { stageId?: string } | null)?.stageId;
+        const stage = stageId && this.store.state.crmStages.find((item) => item.id === stageId && item.workspaceId === document.workspaceId);
+        return { id, action, actorUserId, occurredAt, stageName: stage ? stage.name : null };
+      });
   }
 
   listInvoices(actor: ActorContext, now = new Date()) {
@@ -794,7 +935,7 @@ export class CommerceService {
     this.pipelines.ensureInvoicePlacement(invoice);
     return this.support.canReadRecord(actor, permission, invoice.responsibleUserId) &&
       canAccessPipeline(this.store, actor.user.id, actor.workspaceId, invoice.pipelineId, invoice.responsibleUserId, action) &&
-      this.pipelines.canViewInvoiceStage(actor.user, invoice);
+      this.pipelines.canViewRecordStage(actor.user, invoice);
   }
 
   private invoiceView(invoice: Invoice, now: Date) {
@@ -817,6 +958,7 @@ export class CommerceService {
       deal: deal ? { id: deal.id, title: deal.title } : null,
       sourceEstimateId: invoice.sourceEstimateId ?? null,
       estimateNumber: estimate ? estimateNumber(estimate) : null,
+      title: deal ? `Invoice for ${deal.title}` : estimate?.subject ?? "Invoice",
       stage: stage ?? null,
       isOverdue: this.isOverdue(invoice, now),
       customerName: buyerSnapshot?.legalName ?? companyName(invoice.customerCompanyId) ?? contactName ?? null,
@@ -2154,10 +2296,12 @@ export class CommerceService {
       ),
     };
   }
+  findEstimate(workspaceId: string, id: string) {
+    return this.store.state.estimates.find((row) => row.id === id && row.workspaceId === workspaceId);
+  }
+
   private estimate(workspaceId: string, id: string) {
-    const e = this.store.state.estimates.find(
-      (x) => x.id === id && x.workspaceId === workspaceId,
-    );
+    const e = this.findEstimate(workspaceId, id);
     if (!e)
       throw new AppError("ESTIMATE_NOT_FOUND", "Estimate was not found.", 404);
     return e;
@@ -2208,23 +2352,17 @@ export class CommerceService {
       );
     return stage;
   }
-  private setEstimateSemantic(estimate: Estimate, status: EstimateStatus) {
-    this.ensureEstimateStages(estimate.workspaceId);
-    const stage = this.store.state.estimateStages
-      .filter(
-        (x) =>
-          x.workspaceId === estimate.workspaceId &&
-          x.active &&
-          x.semanticStatus === status,
-      )
-      .sort((a, b) => a.position - b.position)[0];
-    if (!stage)
-      throw conflict(
-        "ESTIMATE_STAGE_INVALID",
-        `No active ${status} Estimate stage is configured.`,
-      );
+  private setEstimateSemantic(estimate: Estimate, status: EstimateStatus, actorUserId?: string) {
+    this.pipelines.ensureEstimatePlacement(estimate);
     estimate.semanticStatus = status;
-    estimate.stageId = stage.id;
+    if (estimate.legacyStageId) {
+      estimate.legacyStageId = this.store.state.estimateStages
+        .filter((stage) => stage.workspaceId === estimate.workspaceId && stage.active && stage.semanticStatus === status)
+        .sort((a, b) => a.position - b.position)[0]?.id ?? null;
+    }
+    const version = estimate.version;
+    this.pipelines.syncEstimateLifecycleStage(estimate, actorUserId);
+    if (estimate.version === version) estimate.version++;
   }
   findInvoice(workspaceId: string, id: string) {
     return this.store.state.invoices.find((row) => row.id === id && row.workspaceId === workspaceId);

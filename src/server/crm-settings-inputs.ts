@@ -10,7 +10,7 @@ export const stageInput = z.object({
 });
 
 export const pipelineInput = z.object({
-  entityType: z.enum(['LEAD', 'DEAL', 'INVOICE']),
+  entityType: z.enum(['LEAD', 'DEAL', 'INVOICE', 'ESTIMATE']),
   name: z.string().trim().min(1).max(120),
   isDefault: z.boolean().optional(),
   transitionRulesEnabled: z.boolean().optional(),

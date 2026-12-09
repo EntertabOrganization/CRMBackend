@@ -667,10 +667,20 @@ export async function persistStateInTransaction(tx: Prisma.TransactionClient,bef
         const beforeById = new Map((before[key] as unknown as Array<{id:string}>).map(row=>[row.id,row]));
         const afterRows = after[key] as unknown as Array<{id:string;workspaceId?:string|null}>;
         for (const row of afterRows) {
-          if (!beforeById.has(row.id) || JSON.stringify(beforeById.get(row.id)) !== JSON.stringify(row)) {
-            const data = JSON.parse(JSON.stringify(row)) as Prisma.InputJsonValue;
-            await packDelegate.upsert({ where:{id:row.id}, create:{id:row.id,workspaceId:row.workspaceId??null,collection:String(key),data}, update:{workspaceId:row.workspaceId??null,collection:String(key),data} });
+          const previous = beforeById.get(row.id);
+          const serialized = JSON.stringify(row);
+          if (previous && JSON.stringify(previous) === serialized) continue;
+          const data = JSON.parse(serialized) as Prisma.InputJsonValue;
+          if (key === 'estimates' && previous) {
+            // Estimate lifecycle changes and lazy placement must not overwrite concurrent revisions.
+            const result = await packDelegate.updateMany({
+              where: { id: row.id, workspaceId: row.workspaceId, collection: key, data: { equals: JSON.parse(JSON.stringify(previous)) } },
+              data: { data },
+            });
+            if (!result.count) throw new AppError('CRM_VERSION_CONFLICT', 'The estimate changed. Reload it and try again.', 409);
+            continue;
           }
+          await packDelegate.upsert({ where:{id:row.id}, create:{id:row.id,workspaceId:row.workspaceId??null,collection:String(key),data}, update:{workspaceId:row.workspaceId??null,collection:String(key),data} });
         }
         const afterIds=new Set(afterRows.map(row=>row.id));
         const removed=(before[key] as unknown as Array<{id:string}>).filter(row=>!afterIds.has(row.id)).map(row=>row.id);

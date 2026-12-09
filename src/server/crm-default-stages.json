@@ -17,6 +17,14 @@
     {"name":"Closed Won","description":"Successfully completed sale.","color":"#7bd8a3","semanticType":"SUCCESS"},
     {"name":"Closed Lost","description":"Unsuccessful sales opportunity.","color":"#ff979d","semanticType":"FAILURE"}
   ],
+  "ESTIMATE": [
+    {"name":"Draft","color":"#a8aebd","semanticType":"PROGRESS","isDefault":true,"estimateStatus":"DRAFT"},
+    {"name":"Sent","color":"#82baff","semanticType":"PROGRESS","estimateStatus":"ACTIVE"},
+    {"name":"Negotiation","color":"#ffdb67","semanticType":"PROGRESS"},
+    {"name":"Accepted","color":"#7bd8a3","semanticType":"SUCCESS","estimateStatus":"ACCEPTED"},
+    {"name":"Declined","color":"#ff979d","semanticType":"FAILURE","estimateStatus":"DECLINED"},
+    {"name":"Expired","color":"#ffba71","semanticType":"FAILURE","estimateStatus":"EXPIRED"}
+  ],
   "INVOICE": [
     {"name":"Draft","color":"#a8aebd","semanticType":"PROGRESS","isDefault":true},
     {"name":"Sent","color":"#82baff","semanticType":"PROGRESS"},

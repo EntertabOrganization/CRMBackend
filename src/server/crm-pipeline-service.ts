@@ -1,4 +1,4 @@
-import type { Invoice } from './commercial/types';
+import type { Estimate, EstimateStatus, Invoice } from './commercial/types';
 import { AuditService } from './audit-service';
 import type {
   CrmLostReason,
@@ -22,8 +22,9 @@ import stageDefinitions from './crm-default-stages.json';
 import { assertPipelineAccess, pipelineAccess, type PipelineAction } from './crm-pipeline-access';
 import { scopeCoversUser } from './workspace-scope';
 
-type SalesEntityType = Exclude<CrmPipelineEntityType, 'INVOICE'>;
-type PipelineRecord = CrmLead | CrmDeal | Invoice;
+type SalesEntityType = 'LEAD' | 'DEAL';
+type BillingEntityType = 'ESTIMATE' | 'INVOICE';
+type PipelineRecord = CrmLead | CrmDeal | Invoice | Estimate;
 
 type StageInput = {
   name: string;
@@ -32,6 +33,7 @@ type StageInput = {
   semanticType: CrmStageSemanticType;
   isDefault?: boolean;
   position?: number;
+  estimateStatus?: EstimateStatus;
 };
 const defaultCrmStages = stageDefinitions as Record<CrmPipelineEntityType, StageInput[]>;
 
@@ -164,9 +166,15 @@ export class CrmPipelineService {
       'invoice.read': 'read', 'invoice.create': 'create', 'invoice.update_draft': 'update',
       'invoice.archive': 'delete', 'invoice.transition': 'transition',
     };
-    const actionFor = (key: string) => pipeline.entityType === 'INVOICE'
-      ? invoiceActions[key]
-      : key.startsWith(prefix) ? key.slice(prefix.length) : ['import.create', 'export.create'].includes(key) ? key.split('.')[0] : undefined;
+    const estimateActions: Record<string, string> = {
+      'estimate.read': 'read', 'estimate.create': 'create', 'estimate.update': 'update',
+      'estimate.archive': 'delete', 'estimate.transition': 'transition', 'estimate.convert': 'convert',
+    };
+    const actionFor = (key: string) => {
+      if (pipeline.entityType === 'INVOICE') return invoiceActions[key];
+      if (pipeline.entityType === 'ESTIMATE') return estimateActions[key];
+      return key.startsWith(prefix) ? key.slice(prefix.length) : ['import.create', 'export.create'].includes(key) ? key.split('.')[0] : undefined;
+    };
     const permissions = new Map(this.store.state.permissions.flatMap((permission) => {
       const action = actionFor(permission.key);
       return action ? [[permission.id, action] as const] : [];
@@ -316,6 +324,7 @@ export class CrmPipelineService {
   ) {
     this.assertPipelineManager(actor.id, workspaceId);
     if (input.entityType === 'INVOICE') this.ensureInvoicePipeline(workspaceId);
+    if (input.entityType === 'ESTIMATE') this.ensureEstimatePipeline(workspaceId);
     const pipeline = this.buildPipeline(workspaceId, input.entityType, input.name, {
       isDefault: Boolean(input.isDefault),
       transitionRulesEnabled: Boolean(input.transitionRulesEnabled),
@@ -342,6 +351,7 @@ export class CrmPipelineService {
   listPipelines(actor: User, workspaceId: string, entityType?: CrmPipelineEntityType) {
     this.assertMembership(actor.id, workspaceId);
     if (entityType === 'INVOICE') this.ensureInvoicePipeline(workspaceId);
+    if (entityType === 'ESTIMATE') this.ensureEstimatePipeline(workspaceId);
     return this.store.state.crmPipelines.filter(
       (pipeline) => pipeline.workspaceId === workspaceId && pipeline.isActive && (!entityType || pipeline.entityType === entityType),
     );
@@ -351,10 +361,23 @@ export class CrmPipelineService {
     return this.defaultPipeline(workspaceId, 'INVOICE', 'Default Invoice Pipeline', defaultCrmStages.INVOICE).pipeline;
   }
 
+  ensureEstimatePipeline(workspaceId: string) {
+    return this.defaultPipeline(workspaceId, 'ESTIMATE', 'Default Estimate Pipeline', defaultCrmStages.ESTIMATE).pipeline;
+  }
+
   invoicePlacement(workspaceId: string, pipelineId?: string | null, stageId?: string | null) {
+    return this.billingPlacement(workspaceId, 'INVOICE', pipelineId, stageId);
+  }
+
+  estimatePlacement(workspaceId: string, pipelineId?: string | null, stageId?: string | null) {
+    return this.billingPlacement(workspaceId, 'ESTIMATE', pipelineId, stageId);
+  }
+
+  private billingPlacement(workspaceId: string, entityType: BillingEntityType, pipelineId?: string | null, stageId?: string | null) {
     const stage = stageId ? this.activeStage(workspaceId, stageId) : null;
-    const selected = pipelineId ?? stage?.pipelineId ?? this.ensureInvoicePipeline(workspaceId).id;
-    const placement = this.resolvePipelineAndStage(workspaceId, 'INVOICE', selected, stageId ?? undefined);
+    const selected = pipelineId ?? stage?.pipelineId ??
+      (entityType === 'ESTIMATE' ? this.ensureEstimatePipeline(workspaceId) : this.ensureInvoicePipeline(workspaceId)).id;
+    const placement = this.resolvePipelineAndStage(workspaceId, entityType, selected, stageId ?? undefined);
     if (stageId) return placement;
     const first = this.store.state.crmStages
       .filter((item) => item.workspaceId === workspaceId && item.pipelineId === selected && item.isActive)
@@ -370,30 +393,67 @@ export class CrmPipelineService {
     invoice.stageId = (recovered ?? stage).id;
   }
 
-  assertInvoiceCreateStage(actor: User, stage: CrmStage) {
+  ensureEstimatePlacement(estimate: Estimate) {
+    if (this.hasValidPipelineStage(estimate.workspaceId, 'ESTIMATE', estimate)) return;
+    const { pipeline } = this.estimatePlacement(estimate.workspaceId);
+    const legacy = this.store.state.estimateStages.find((stage) =>
+      stage.workspaceId === estimate.workspaceId && stage.id === (estimate.legacyStageId ?? estimate.stageId),
+    );
+    if (legacy) estimate.legacyStageId = legacy.id;
+    estimate.pipelineId = pipeline.id;
+    estimate.stageId = this.estimateLifecycleStage(pipeline.id, legacy?.semanticStatus ?? estimate.semanticStatus).id;
+  }
+
+  syncEstimateLifecycleStage(estimate: Estimate, actorUserId?: string) {
+    this.ensureEstimatePlacement(estimate);
+    const stage = this.estimateLifecycleStage(estimate.pipelineId!, estimate.semanticStatus);
+    this.setBillingStage('ESTIMATE', estimate, stage, actorUserId);
+  }
+
+  estimateLifecycleStage(pipelineId: string, status: EstimateStatus) {
+    const target = status === 'CONVERTED' ? 'ACCEPTED' : status;
+    const name = { DRAFT: 'draft', ACTIVE: 'sent', ACCEPTED: 'accepted', DECLINED: 'declined', EXPIRED: 'expired' }[target];
+    const semanticType = target === 'ACCEPTED' ? 'SUCCESS' : ['DECLINED', 'EXPIRED'].includes(target) ? 'FAILURE' : 'PROGRESS';
+    const stages = this.store.state.crmStages.filter((item) => item.pipelineId === pipelineId && item.isActive)
+      .sort((a, b) => a.position - b.position || a.id.localeCompare(b.id));
+    return stages.find((item) => item.estimateStatus === target && item.semanticType === semanticType)
+      ?? stages.find((item) => normalizeName(item.name) === name && item.semanticType === semanticType)
+      ?? (semanticType === 'PROGRESS' ? this.defaultStage(pipelineId) : stages.find((item) => item.semanticType === semanticType)!);
+  }
+
+  assertBillingCreateStage(actor: User, stage: CrmStage) {
     this.assertStageAccess(actor.id, stage.workspaceId, stage.id, 'enter');
   }
 
-  canViewInvoiceStage(actor: User, invoice: Invoice) {
-    return this.canAccessStage(actor.id, invoice.workspaceId, invoice.stageId!, 'view');
+  canViewRecordStage(actor: User, record: PipelineRecord) {
+    return !record.stageId || this.canAccessStage(actor.id, record.workspaceId, record.stageId, 'view');
   }
 
   moveInvoiceStage(actor: User, invoice: Invoice, stageId: string, pipelineId?: string) {
     this.ensureInvoicePlacement(invoice);
-    const { workspaceId, responsibleUserId } = invoice;
-    const { pipeline, stage } = this.invoicePlacement(workspaceId, pipelineId ?? invoice.pipelineId, stageId);
-    assertPipelineAccess(this.store, actor.id, workspaceId, invoice.pipelineId, responsibleUserId, 'transition');
+    this.moveBillingStage(actor, 'INVOICE', invoice, stageId, pipelineId);
+  }
+
+  moveEstimateStage(actor: User, estimate: Estimate, stageId: string, pipelineId?: string) {
+    this.ensureEstimatePlacement(estimate);
+    this.moveBillingStage(actor, 'ESTIMATE', estimate, stageId, pipelineId);
+  }
+
+  private moveBillingStage(actor: User, entityType: BillingEntityType, record: Invoice | Estimate, stageId: string, pipelineId?: string) {
+    const { workspaceId, responsibleUserId } = record;
+    const { pipeline, stage } = this.billingPlacement(workspaceId, entityType, pipelineId ?? record.pipelineId, stageId);
+    assertPipelineAccess(this.store, actor.id, workspaceId, record.pipelineId, responsibleUserId, 'transition');
     assertPipelineAccess(this.store, actor.id, workspaceId, pipeline.id, responsibleUserId, 'transition');
-    this.assertStageAccess(actor.id, workspaceId, invoice.stageId!, 'leave');
+    this.assertStageAccess(actor.id, workspaceId, record.stageId!, 'leave');
     this.assertStageAccess(actor.id, workspaceId, stage.id, 'enter');
-    this.setInvoiceStage(invoice, stage, actor.id);
+    this.setBillingStage(entityType, record, stage, actor.id);
   }
 
   syncInvoiceFinancialStage(invoice: Invoice, actorUserId?: string, returnToDefault = false) {
     this.ensureInvoicePlacement(invoice);
     const stage = this.invoiceFinancialStage(invoice, invoice.pipelineId!) ??
       (returnToDefault ? this.defaultStage(invoice.pipelineId!) : undefined);
-    if (stage) this.setInvoiceStage(invoice, stage, actorUserId);
+    if (stage) this.setBillingStage('INVOICE', invoice, stage, actorUserId);
   }
 
   private invoiceFinancialStage(invoice: Invoice, pipelineId: string) {
@@ -413,15 +473,15 @@ export class CrmPipelineService {
     return undefined;
   }
 
-  private setInvoiceStage(invoice: Invoice, stage: CrmStage, actorUserId?: string) {
-    if (invoice.stageId === stage.id) return;
-    const before = { pipelineId: invoice.pipelineId ?? null, stageId: invoice.stageId ?? null, version: invoice.version };
-    invoice.pipelineId = stage.pipelineId;
-    invoice.stageId = stage.id;
-    invoice.version += 1;
-    this.appendStageHistory(invoice.workspaceId, 'INVOICE', invoice.id, before.pipelineId, before.stageId, stage.pipelineId, stage.id, actorUserId ?? null);
-    this.emitStageChanged(invoice.workspaceId, 'INVOICE', invoice.id, actorUserId ?? null, before,
-      { pipelineId: stage.pipelineId, stageId: stage.id, version: invoice.version });
+  private setBillingStage(entityType: BillingEntityType, record: Invoice | Estimate, stage: CrmStage, actorUserId?: string) {
+    if (record.stageId === stage.id) return;
+    const before = { pipelineId: record.pipelineId ?? null, stageId: record.stageId ?? null, version: record.version };
+    record.pipelineId = stage.pipelineId;
+    record.stageId = stage.id;
+    record.version += 1;
+    this.appendStageHistory(record.workspaceId, entityType, record.id, before.pipelineId, before.stageId, stage.pipelineId, stage.id, actorUserId ?? null);
+    this.emitStageChanged(record.workspaceId, entityType, record.id, actorUserId ?? null, before,
+      { pipelineId: stage.pipelineId, stageId: stage.id, version: record.version });
   }
 
   createStage(actor: User, workspaceId: string, pipelineId: string, input: StageInput) {
@@ -467,8 +527,8 @@ export class CrmPipelineService {
     if (input.name && normalizeName(input.name) !== normalizeName(stage.name)) {
       this.validateStageNameUnique(pipeline.id, input.name, stage.id);
     }
-    if (pipeline.entityType === 'INVOICE' && input.isActive === false) {
-      throw badRequest('CRM_STAGE_MIGRATION_REQUIRED', 'Use stage deactivation to move invoices to a replacement stage.');
+    if (['INVOICE', 'ESTIMATE'].includes(pipeline.entityType) && input.isActive === false) {
+      throw badRequest('CRM_STAGE_MIGRATION_REQUIRED', 'Use stage deactivation to move documents to a replacement stage.');
     }
     const nextStage = { ...stage, ...input, updatedAt: now(), version: stage.version + 1 };
     const nextStages = this.store.state.crmStages
@@ -1165,6 +1225,7 @@ export class CrmPipelineService {
       color: typeof input.color === 'string' && /^#[0-9a-f]{6}$/i.test(input.color) ? input.color : null,
       position: input.position ?? index * 10,
       semanticType: input.semanticType,
+      ...(input.estimateStatus ? { estimateStatus: input.estimateStatus } : {}),
       isDefault: Boolean(input.isDefault),
       isActive: true,
       createdAt: now(),
@@ -1291,7 +1352,7 @@ export class CrmPipelineService {
       workspaceId,
       actorUserId,
       action: `CRM.${entityType}.STAGE_CHANGED`,
-      entityType: entityType === 'INVOICE' ? 'Invoice' : `Crm${entityType === 'LEAD' ? 'Lead' : 'Deal'}`,
+      entityType: entityType === 'INVOICE' ? 'Invoice' : entityType === 'ESTIMATE' ? 'Estimate' : `Crm${entityType === 'LEAD' ? 'Lead' : 'Deal'}`,
       entityId: recordId,
       beforeData: before,
       afterData: after,
@@ -1373,6 +1434,11 @@ export class CrmPipelineService {
       const invoices = this.store.state.invoices.filter((record) => record.workspaceId === workspaceId);
       for (const invoice of invoices) this.ensureInvoicePlacement(invoice);
       return invoices;
+    }
+    if (entityType === 'ESTIMATE') {
+      const estimates = this.store.state.estimates.filter((record) => record.workspaceId === workspaceId);
+      for (const estimate of estimates) this.ensureEstimatePlacement(estimate);
+      return estimates;
     }
     const records = entityType === 'LEAD' ? this.store.state.crmLeads : this.store.state.crmDeals;
     return records.filter((record) => record.workspaceId === workspaceId && !record.isDeleted);

@@ -2721,6 +2721,7 @@ enum CrmPipelineEntityType {
   LEAD
   DEAL
   INVOICE
+  ESTIMATE
 }
 
 enum CrmRecordEntityType {
@@ -3180,6 +3181,7 @@ model CrmStage {
   color        String?
   position     Int
   semanticType CrmStageSemanticType @map("semantic_type")
+  estimateStatus String?            @map("estimate_status")
   isDefault    Boolean              @default(false) @map("is_default")
   isActive     Boolean              @default(true) @map("is_active")
   createdAt    DateTime             @default(now()) @map("created_at")

@@ -18,7 +18,13 @@ import type {
 } from "./types";
 import { CommercialSupport, stableHash } from "./support";
 import type { FormProtectionRegistry } from "./form-protection";
-import type { FormFileAdapter } from "./form-files";
+import {
+  DEFAULT_MAX_FORM_UPLOAD_BYTES,
+  MAX_PLATFORM_FORM_UPLOAD_BYTES,
+  normalizeMimeType,
+  sanitizeOriginalFilename,
+  type FormFileAdapter,
+} from "./form-files";
 
 type Access = {
   requireScope(actor: ActorContext, key: string): unknown;
@@ -35,9 +41,13 @@ export class FormService {
     private readonly crm: CrmPipelineService,
     private readonly commerce: CommerceService,
     private readonly protection: FormProtectionRegistry,
-    private readonly files: FormFileAdapter,
+    private files: FormFileAdapter,
   ) {
     this.support = new CommercialSupport(store, access);
+  }
+
+  setFileAdapter(adapter: FormFileAdapter) {
+    this.files = adapter;
   }
 
   create(
@@ -480,6 +490,7 @@ export class FormService {
       restrictedToken?: string;
       fileIds?: string[];
       uploadOwnerToken?: string;
+      uploadOwnerTokens?: string[] | Record<string, string>;
       protectionToken?: string;
       attribution?: Record<string, unknown>;
       processImmediately?: boolean;
@@ -537,7 +548,25 @@ export class FormService {
     }
     const clean = this.validatePayload(v, fieldPayload);
     const attribution = this.cleanAttribution(options.attribution);
-    for (const fileId of options.fileIds ?? []) {
+    const fileIds = [...new Set((options.fileIds ?? []).filter(Boolean))];
+    const ownerTokenHashes = new Set<string>();
+    if (options.uploadOwnerToken) {
+      for (const part of options.uploadOwnerToken.split(",")) {
+        const trimmed = part.trim();
+        if (trimmed) ownerTokenHashes.add(hash(trimmed));
+      }
+    }
+    const tokenMap =
+      options.uploadOwnerTokens && !Array.isArray(options.uploadOwnerTokens)
+        ? options.uploadOwnerTokens
+        : null;
+    if (Array.isArray(options.uploadOwnerTokens)) {
+      for (const tok of options.uploadOwnerTokens) {
+        if (typeof tok === "string" && tok.trim())
+          ownerTokenHashes.add(hash(tok.trim()));
+      }
+    }
+    for (const fileId of fileIds) {
       const file = this.store.state.crmFormUploads.find(
         (x) =>
           x.id === fileId &&
@@ -556,10 +585,11 @@ export class FormService {
           "FORM_UPLOAD_NOT_CLEAN",
           "Only clean uploads can be submitted.",
         );
-      if (
-        !options.uploadOwnerToken ||
-        file.ownerTokenHash !== hash(options.uploadOwnerToken)
-      )
+      const mappedToken = tokenMap?.[fileId];
+      const owned = mappedToken
+        ? file.ownerTokenHash === hash(mappedToken.trim())
+        : ownerTokenHashes.has(file.ownerTokenHash);
+      if (!owned)
         throw new AppError(
           "FORM_UPLOAD_OWNERSHIP_INVALID",
           "Upload does not belong to this submission session.",
@@ -569,7 +599,7 @@ export class FormService {
     const requestHash = stableHash({
       payload: clean,
       respondentEmail: normalizedRespondentEmail,
-      fileIds: options.fileIds ?? [],
+      fileIds,
       attribution,
     });
     if (options.idempotencyKey) {
@@ -629,7 +659,7 @@ export class FormService {
       values: structuredClone(clean),
       consentEvidence,
       attribution,
-      fileIds: [...(options.fileIds ?? [])],
+      fileIds: [...fileIds],
       idempotencyKey: options.idempotencyKey ?? null,
       requestHash,
       submittedAt: new Date(),
@@ -817,7 +847,14 @@ export class FormService {
   }
   initiateUpload(
     publicKey: string,
-    input: { fieldKey: string; mimeType: string; size: number },
+    input: {
+      fieldKey: string;
+      mimeType: string;
+      size: number;
+      originalName?: string;
+      fileName?: string;
+      name?: string;
+    },
     options: { sessionUserId?: string; restrictedToken?: string } = {},
   ) {
     const f = this.store.state.crmForms.find(
@@ -837,20 +874,20 @@ export class FormService {
         "FORM_UPLOAD_INVALID",
         "Upload field is not part of the published form.",
       );
-    const maximum =
-      typeof field.validation?.maxSize === "number"
-        ? field.validation.maxSize
-        : 25_000_000;
+    const maximum = this.resolveMaxUploadBytes(field);
     if (
       !Number.isInteger(input.size) ||
       input.size <= 0 ||
       input.size > maximum
     )
       throw badRequest("FORM_UPLOAD_INVALID", "Upload size is invalid.");
-    const allowed = Array.isArray(field.validation?.mimeTypes)
-      ? field.validation!.mimeTypes!.map(String)
-      : [];
-    if (allowed.length && !allowed.includes(input.mimeType))
+    const mimeType =
+      normalizeMimeType(input.mimeType) || "application/octet-stream";
+    const originalName = sanitizeOriginalFilename(
+      input.originalName ?? input.fileName ?? input.name,
+    );
+    const accepted = this.resolveAcceptedTypes(field);
+    if (accepted.length && !this.matchesAcceptedTypes(mimeType, originalName, accepted))
       throw badRequest(
         "FORM_UPLOAD_INVALID",
         "Upload MIME type is not allowed.",
@@ -860,8 +897,9 @@ export class FormService {
     const target = this.files.begin({
       workspaceId: f.workspaceId,
       formId: f.id,
+      publicKey: f.publicKey,
       uploadId: id,
-      mimeType: input.mimeType,
+      mimeType,
       size: input.size,
     });
     const row: FormUpload = {
@@ -870,8 +908,10 @@ export class FormService {
       formId: f.id,
       fieldKey: field.key,
       status: "UPLOADING",
-      mimeType: input.mimeType,
+      mimeType,
       size: input.size,
+      originalName,
+      contentStored: false,
       ownerTokenHash: hash(token),
       expiresAt: new Date(Date.now() + 3600000),
       storageReference: target.storageReference,
@@ -881,7 +921,146 @@ export class FormService {
       uploadId: id,
       ownerToken: token,
       uploadUrl: target.uploadUrl,
+      originalName,
       expiresAt: row.expiresAt,
+    };
+  }
+  async uploadContent(
+    publicKey: string,
+    uploadId: string,
+    ownerToken: string,
+    bytes: Buffer,
+    contentType?: string,
+  ) {
+    const f = this.store.state.crmForms.find(
+      (x) => x.publicKey === publicKey && x.status === "PUBLISHED",
+    );
+    if (!f)
+      throw new AppError("FORM_NOT_PUBLISHED", "Form is not published.", 404);
+    const row = this.store.state.crmFormUploads.find(
+      (x) =>
+        x.id === uploadId &&
+        x.formId === f.id &&
+        x.workspaceId === f.workspaceId,
+    );
+    if (
+      !row ||
+      !ownerToken ||
+      row.ownerTokenHash !== hash(ownerToken) ||
+      row.expiresAt <= new Date()
+    )
+      throw new AppError(
+        "FORM_UPLOAD_OWNERSHIP_INVALID",
+        "Upload token is invalid or expired.",
+        403,
+      );
+    if (row.status !== "UPLOADING")
+      throw conflict("FORM_UPLOAD_INVALID", "Upload is no longer accepting content.");
+    if (!row.storageReference)
+      throw conflict("FORM_UPLOAD_INVALID", "Upload storage reference is missing.");
+    const version = f.publishedVersionId
+      ? this.version(f.workspaceId, f.publishedVersionId)
+      : null;
+    const field = version?.fields.find((x) => x.key === row.fieldKey);
+    const maximum = this.resolveMaxUploadBytes(field);
+    if (bytes.length <= 0 || bytes.length > maximum)
+      throw new AppError(
+        "FORM_UPLOAD_TOO_LARGE",
+        `Upload size exceeds allowed limit (${maximum} bytes).`,
+        413,
+      );
+    if (bytes.length !== row.size)
+      throw badRequest(
+        "FORM_UPLOAD_SIZE_MISMATCH",
+        `Uploaded content length (${bytes.length}) does not match declared size (${row.size}).`,
+      );
+    if (contentType) {
+      const normalized = normalizeMimeType(contentType);
+      if (
+        normalized &&
+        normalized !== "application/octet-stream" &&
+        normalized !== normalizeMimeType(row.mimeType)
+      ) {
+        throw badRequest(
+          "FORM_UPLOAD_INVALID",
+          "Content-Type does not match declared upload MIME type.",
+        );
+      }
+    }
+    const accepted = this.resolveAcceptedTypes(field);
+    if (
+      accepted.length &&
+      !this.matchesAcceptedTypes(
+        normalizeMimeType(row.mimeType),
+        row.originalName ?? "file",
+        accepted,
+      )
+    ) {
+      throw badRequest("FORM_UPLOAD_INVALID", "Upload file type is not allowed.");
+    }
+    await this.files.store({
+      storageReference: row.storageReference,
+      bytes,
+      mimeType: row.mimeType,
+    });
+    row.contentStored = true;
+    return {
+      uploadId: row.id,
+      status: row.status,
+      size: row.size,
+      mimeType: row.mimeType,
+      originalName: row.originalName ?? null,
+    };
+  }
+  async downloadSubmissionFile(
+    actor: ActorContext,
+    formId: string,
+    submissionId: string,
+    uploadId: string,
+  ) {
+    const f = this.form(actor.workspaceId, formId);
+    this.support.requireRecord(
+      actor,
+      "form.read_submission",
+      f.responsibleUserId,
+    );
+    const s = this.store.state.crmFormSubmissions.find(
+      (x) =>
+        x.id === submissionId &&
+        x.formId === formId &&
+        x.workspaceId === actor.workspaceId,
+    );
+    if (!s)
+      throw new AppError(
+        "FORM_SUBMISSION_NOT_FOUND",
+        "Submission was not found.",
+        404,
+      );
+    if (!s.fileIds.includes(uploadId))
+      throw new AppError(
+        "FORM_UPLOAD_NOT_FOUND",
+        "Upload is not attached to this submission.",
+        404,
+      );
+    const upload = this.store.state.crmFormUploads.find(
+      (x) =>
+        x.id === uploadId &&
+        x.formId === formId &&
+        x.workspaceId === actor.workspaceId,
+    );
+    if (!upload || !upload.storageReference)
+      throw new AppError("FORM_UPLOAD_NOT_FOUND", "Upload was not found.", 404);
+    if (upload.status !== "CLEAN")
+      throw conflict(
+        "FORM_UPLOAD_NOT_CLEAN",
+        "Only clean uploads can be downloaded.",
+      );
+    const bytes = await this.files.read(upload.storageReference);
+    return {
+      bytes,
+      mimeType: upload.mimeType || "application/octet-stream",
+      originalName: sanitizeOriginalFilename(upload.originalName),
+      size: bytes.length,
     };
   }
   finalizeUpload(publicKey: string, uploadId: string, ownerToken: string) {
@@ -948,8 +1127,13 @@ export class FormService {
       row.id,
       { formId: row.formId, status: row.status },
     );
-    if (row.status === "FAILED")
-      throw new AppError("FORM_UPLOAD_SCAN_FAILED", "Upload scan failed.", 503);
+    const pendingJob = this.store.state.backgroundJobs.find(
+      (x) => x.key === `form-upload:${row.id}` && x.status === "PENDING",
+    );
+    if (pendingJob) {
+      pendingJob.status = "SUCCEEDED";
+      pendingJob.lastError = null;
+    }
     return row;
   }
   registerUpload(
@@ -2006,8 +2190,13 @@ export class FormService {
         );
       if (
         ["FILE", "FILES"].includes(field.type.toUpperCase()) &&
-        typeof field.validation?.maxSize === "number" &&
-        (field.validation.maxSize <= 0 || field.validation.maxSize > 25_000_000)
+        ((typeof field.validation?.maxSize === "number" &&
+          (field.validation.maxSize <= 0 ||
+            field.validation.maxSize > MAX_PLATFORM_FORM_UPLOAD_BYTES)) ||
+          (typeof field.validation?.maxSizeMb === "number" &&
+            (field.validation.maxSizeMb <= 0 ||
+              field.validation.maxSizeMb * 1024 * 1024 >
+                MAX_PLATFORM_FORM_UPLOAD_BYTES)))
       )
         throw badRequest(
           "FORM_VALIDATION_FAILED",
@@ -2240,6 +2429,30 @@ export class FormService {
       add("TYPE", "Field must be boolean.");
       return;
     }
+    if (type === "FILE" || type === "FILES") {
+      const checkFileEntry = (entry: unknown) => {
+        if (typeof entry === "string") return true;
+        if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+          const rec = entry as Record<string, unknown>;
+          return typeof rec.uploadId === "string" && rec.uploadId.length > 0;
+        }
+        return false;
+      };
+      if (Array.isArray(value)) {
+        if (!field.multiple && type !== "FILES" && value.length > 1) {
+          add("MULTIPLE_NOT_ALLOWED", "Only one file is allowed for this field.");
+          return;
+        }
+        if (!value.every(checkFileEntry)) {
+          add("TYPE", "File entry is invalid.");
+          return;
+        }
+      } else if (!checkFileEntry(value)) {
+        add("TYPE", "File value is invalid.");
+        return;
+      }
+      return;
+    }
     if (
       type === "EMAIL" &&
       typeof value === "string" &&
@@ -2438,10 +2651,81 @@ export class FormService {
         action: b.action,
         createdAt: b.createdAt,
       }));
+    const files = (s.fileIds ?? [])
+      .map((fileId) =>
+        this.store.state.crmFormUploads.find(
+          (u) =>
+            u.id === fileId &&
+            u.workspaceId === s.workspaceId &&
+            u.formId === s.formId,
+        ),
+      )
+      .filter((u): u is FormUpload => Boolean(u))
+      .map((u) => ({
+        id: u.id,
+        fieldKey: u.fieldKey ?? null,
+        originalName: sanitizeOriginalFilename(u.originalName),
+        mimeType: u.mimeType,
+        size: u.size,
+        status: u.status,
+      }));
     return {
       ...s,
       bindings,
+      files,
     };
+  }
+  private resolveMaxUploadBytes(field?: FormField | null): number {
+    const validation = field?.validation;
+    if (
+      typeof validation?.maxSize === "number" &&
+      Number.isFinite(validation.maxSize) &&
+      validation.maxSize > 0
+    ) {
+      return Math.min(Math.floor(validation.maxSize), MAX_PLATFORM_FORM_UPLOAD_BYTES);
+    }
+    if (
+      typeof validation?.maxSizeMb === "number" &&
+      Number.isFinite(validation.maxSizeMb) &&
+      validation.maxSizeMb > 0
+    ) {
+      return Math.min(
+        Math.floor(validation.maxSizeMb * 1024 * 1024),
+        MAX_PLATFORM_FORM_UPLOAD_BYTES,
+      );
+    }
+    return DEFAULT_MAX_FORM_UPLOAD_BYTES;
+  }
+  private resolveAcceptedTypes(field?: FormField | null): string[] {
+    const raw =
+      field?.validation?.mimeTypes ?? field?.validation?.acceptedTypes;
+    if (Array.isArray(raw)) {
+      return raw.map((x) => String(x).trim().toLowerCase()).filter(Boolean);
+    }
+    if (typeof raw === "string" && raw.trim()) {
+      return raw
+        .split(",")
+        .map((x) => x.trim().toLowerCase())
+        .filter(Boolean);
+    }
+    return [];
+  }
+  private matchesAcceptedTypes(
+    mimeType: string,
+    originalName: string,
+    accepted: string[],
+  ): boolean {
+    const normMime = normalizeMimeType(mimeType);
+    const lowerName = originalName.toLowerCase();
+    return accepted.some((rule) => {
+      if (rule === "*" || rule === "*/*") return true;
+      if (rule.startsWith(".")) return lowerName.endsWith(rule);
+      if (rule.endsWith("/*")) {
+        const prefix = rule.slice(0, -1);
+        return normMime.startsWith(prefix);
+      }
+      return normMime === rule;
+    });
   }
   private safeRedirect(url?: string | null) {
     if (!url) return;

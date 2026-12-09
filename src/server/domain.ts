@@ -5,7 +5,7 @@ export type InvitationStatus = 'PENDING' | 'ACCEPTED' | 'REJECTED' | 'REVOKED' |
 export type PermissionScope = 'OWN' | 'DEPARTMENT' | 'DEPARTMENT_TREE' | 'WORKSPACE';
 export type PartnerApplicationStatus = 'PENDING' | 'APPROVED' | 'REJECTED';
 export type PartnerStatus = 'ACTIVE' | 'SUSPENDED';
-export type CrmPipelineEntityType = 'LEAD' | 'DEAL' | 'INVOICE';
+export type CrmPipelineEntityType = 'LEAD' | 'DEAL' | 'INVOICE' | 'ESTIMATE';
 export type CrmRecordEntityType = 'LEAD' | 'DEAL' | 'CONTACT' | 'COMPANY';
 export type CrmStageSemanticType = 'PROGRESS' | 'SUCCESS' | 'FAILURE';
 export type CrmLeadStatus = 'ACTIVE' | 'QUALIFIED' | 'DISQUALIFIED';
@@ -234,6 +234,7 @@ export type CrmStage = {
   color?: string | null;
   position: number;
   semanticType: CrmStageSemanticType;
+  estimateStatus?: string | null;
   isDefault: boolean;
   isActive: boolean;
   createdAt: Date;
