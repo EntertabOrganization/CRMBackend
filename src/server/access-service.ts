@@ -14,16 +14,19 @@ export type ActorContext = {
   workspace: Workspace;
 };
 
+type CrmRecordOwner = {
+  find(workspaceId: string, id: string): { responsibleUserId?: string | null } | undefined;
+  allowed(actor: ActorContext, id: string, action: 'read' | 'update'): boolean;
+};
+
 /**
  * Shared workspace/permission evaluation for the Custom Fields, Activities and Timeline modules.
  * CRM record access deliberately mirrors CrmCoreService (OWN/WORKSPACE + observers) so that field, timeline
  * and activity access can never be broader than the record access users already have in CRM.
  */
 export class AccessService {
-  private readonly recordOwners = new Map<string, { find(workspaceId: string, id: string): { responsibleUserId: string } | undefined;
-    allowed(actor: ActorContext, id: string, action: 'read' | 'update'): boolean }>();
-  registerRecordOwner(type: string, owner: { find(workspaceId: string, id: string): { responsibleUserId: string } | undefined;
-    allowed(actor: ActorContext, id: string, action: 'read' | 'update'): boolean }) { this.recordOwners.set(type, owner); }
+  private readonly recordOwners = new Map<string, CrmRecordOwner>();
+  registerRecordOwner(type: string, owner: CrmRecordOwner) { this.recordOwners.set(type, owner); }
   constructor(private readonly store: InMemoryStore) {}
 
   /** Resolves the actor inside the server-resolved workspace. Never trusts a client-supplied workspace claim. */
@@ -110,6 +113,7 @@ export class AccessService {
 
   private crmPermissionKey(entityType: string, action: 'read' | 'update' | 'create') {
     if (entityType === 'ESTIMATE') return `estimate.${action}`;
+    if (entityType === 'INVOICE') return action === 'update' ? 'invoice.update_draft' : `invoice.${action}`;
     return `crm.${entityType.toLowerCase()}.${action}`;
   }
 

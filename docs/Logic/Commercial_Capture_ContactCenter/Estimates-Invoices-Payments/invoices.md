@@ -176,12 +176,21 @@ Creating from an Estimate uses the Estimate conversion command so conversion beh
 invoice.create
 invoice.read
 invoice.update_draft
+invoice.transition
 invoice.issue
 invoice.void
 invoice.cancel
 invoice.read_payments
 invoice.archive
 ```
+
+## Invoice pipelines
+
+- Use `GET /api/v1/crm/pipelines?entityType=INVOICE&includeStages=true` and the shared CRM pipeline, stage and role access endpoints. Pipeline management uses `crm.pipeline.manage`. Invoice role scopes inherit the commercial `invoice.*` grants.
+- `POST /api/v1/invoices` accepts a Workspace deal, a source estimate, or both when their deal links agree. Both this endpoint and `POST /api/v1/estimates/:id/invoices` accept `pipelineId`, `stageId` and `dueDate`. Conversion copies the accepted revision when available and uses the current revision otherwise.
+- `GET /api/v1/invoices` accepts `dealId`, `estimateId`, `pipelineId`, `stageId`, `status` and `q`. The exact deal and estimate filters use record IDs. `q` searches the invoice number, customer, deal title and estimate number. `OVERDUE` filters on the derived overdue flag.
+- Use `PATCH /api/v1/invoices/:id/stage` with `stageId`, an optional destination `pipelineId` and an optional `expectedVersion`. Stage moves leave financial balances and status under the invoice lifecycle. Payment and void events can move an invoice automatically.
+- Provide `invoiceId`, `amount` and `currencyCode` to `POST /api/v1/payments/manual` to allocate the entire payment to one invoice. For a manual payment refund, `POST /api/v1/payments/:id/refunds` also accepts `allocationId` and atomically releases the refunded amount from that allocation. This adjustment requires `payment.reverse_allocation`.
 
 ## Events
 

@@ -140,7 +140,9 @@ export class WorkspaceService {
       };
       this.store.state.roles.push(createdRole);
       for (const perm of activePerms) {
-        if (!def.match(perm.key)) continue;
+        // Default roles grant invoice stage moves wherever they grant draft editing.
+        const grantKey = perm.key === 'invoice.transition' ? 'invoice.update_draft' : perm.key;
+        if (!def.match(grantKey)) continue;
         this.store.state.rolePermissions.push({
           id: this.store.id(),
           roleId: createdRole.id,

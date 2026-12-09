@@ -6,9 +6,12 @@ import type { CrmCoreService } from "../crm-core-service";
 import type { CrmPipelineService } from "../crm-pipeline-service";
 import type { CommerceService } from "./commerce-service";
 import type {
+  BackgroundJob,
   CaptureStep,
   CrmForm,
+  FormBranding,
   FormField,
+  FormPage,
   FormSubmission,
   FormUpload,
   FormVersion,
@@ -41,11 +44,15 @@ export class FormService {
     actor: ActorContext,
     input: {
       name: string;
+      description?: string | null;
       mode: "SUBMISSION_ONLY" | "CRM_CAPTURE";
       accessMode: "PUBLIC" | "AUTHENTICATED" | "RESTRICTED_TOKEN";
       successAction?: "MESSAGE" | "REDIRECT";
       successMessage?: string;
       redirectUrl?: string;
+      branding?: FormBranding;
+      limitOneResponsePerEmail?: boolean;
+      previewLanguage?: "en" | "ar";
       responsibleUserId?: string;
       restrictedToken?: string;
       restrictedTokenExpiresAt?: string | Date;
@@ -54,6 +61,8 @@ export class FormService {
         config?: Record<string, unknown>;
       } | null;
       fields?: FormField[];
+      pages?: FormPage[];
+      rules?: Array<Record<string, unknown>>;
       captureRecipe?: CaptureStep[];
     },
   ) {
@@ -83,10 +92,14 @@ export class FormService {
     if (input.spamPolicy) this.protection.get(input.spamPolicy.adapterKey);
     if (input.successAction === "REDIRECT")
       this.safeRedirect(input.redirectUrl);
+    if (input.captureRecipe?.length)
+      this.validateCapturePipelines(actor.workspaceId, input.captureRecipe);
+    const now = new Date();
     const row: CrmForm = {
       id: this.store.id(),
       workspaceId: actor.workspaceId,
       name: this.support.text(input.name, "name"),
+      description: input.description ?? null,
       publicKey: crypto.randomUUID(),
       mode: input.mode,
       accessMode: input.accessMode,
@@ -96,6 +109,19 @@ export class FormService {
       successAction: input.successAction ?? "MESSAGE",
       successMessage: input.successMessage ?? null,
       redirectUrl: input.redirectUrl ?? null,
+      branding: input.branding
+        ? {
+            logoUrl: input.branding.logoUrl ?? null,
+            primaryColor: input.branding.primaryColor ?? "#4F7A6A",
+            secondaryColor: input.branding.secondaryColor ?? "#94B3A7",
+          }
+        : {
+            logoUrl: null,
+            primaryColor: "#4F7A6A",
+            secondaryColor: "#94B3A7",
+          },
+      limitOneResponsePerEmail: Boolean(input.limitOneResponsePerEmail),
+      previewLanguage: input.previewLanguage ?? "en",
       restrictedTokenHash: input.restrictedToken
         ? hash(input.restrictedToken)
         : null,
@@ -109,6 +135,8 @@ export class FormService {
           }
         : null,
       responsibleUserId: input.responsibleUserId ?? actor.user.id,
+      createdAt: now,
+      updatedAt: now,
     };
     const version: FormVersion = {
       id: this.store.id(),
@@ -117,9 +145,10 @@ export class FormService {
       versionNumber: 1,
       status: "DRAFT",
       fields: structuredClone(input.fields ?? []),
-      rules: [],
+      pages: structuredClone(input.pages ?? []),
+      rules: structuredClone(input.rules ?? []),
       captureRecipe: structuredClone(input.captureRecipe ?? []),
-      createdAt: new Date(),
+      createdAt: now,
       publishedAt: null,
     };
     row.currentDraftVersionId = version.id;
@@ -134,33 +163,40 @@ export class FormService {
     this.support.event(actor, "FORM_CREATED", "FORM", row.id, {
       mode: row.mode,
     });
-    return row;
+    return this.safeForm(row, true);
   }
   get(actor: ActorContext, id: string) {
     const f = this.form(actor.workspaceId, id);
     this.support.requireRecord(actor, "form.read", f.responsibleUserId);
-    return this.safeForm(f);
+    return this.safeForm(f, true);
   }
   list(actor: ActorContext) {
-    return this.store.state.crmForms.filter(
-      (x) =>
-        x.workspaceId === actor.workspaceId &&
-        this.support.canReadRecord(actor, "form.read", x.responsibleUserId),
-    ).map((x) => this.safeForm(x));
+    return this.store.state.crmForms
+      .filter(
+        (x) =>
+          x.workspaceId === actor.workspaceId &&
+          this.support.canReadRecord(actor, "form.read", x.responsibleUserId),
+      )
+      .map((x) => this.safeForm(x, false));
   }
   updateDraft(
     actor: ActorContext,
     id: string,
     input: {
       fields?: FormField[];
+      pages?: FormPage[];
       rules?: Array<Record<string, unknown>>;
       captureRecipe?: CaptureStep[];
       name?: string;
+      description?: string | null;
       mode?: CrmForm["mode"];
       accessMode?: CrmForm["accessMode"];
       successAction?: CrmForm["successAction"];
       successMessage?: string | null;
       redirectUrl?: string | null;
+      branding?: FormBranding;
+      limitOneResponsePerEmail?: boolean;
+      previewLanguage?: "en" | "ar";
       responsibleUserId?: string | null;
       restrictedToken?: string;
       restrictedTokenExpiresAt?: string | Date | null;
@@ -199,6 +235,8 @@ export class FormService {
     if (input.spamPolicy) this.protection.get(input.spamPolicy.adapterKey);
     if (input.successAction === "REDIRECT" || input.redirectUrl !== undefined)
       this.safeRedirect(input.redirectUrl);
+    if (input.captureRecipe !== undefined)
+      this.validateCapturePipelines(actor.workspaceId, input.captureRecipe);
     let draft = f.currentDraftVersionId
       ? this.version(actor.workspaceId, f.currentDraftVersionId)
       : null;
@@ -220,12 +258,31 @@ export class FormService {
       f.currentDraftVersionId = draft.id;
     }
     if (input.name) f.name = this.support.text(input.name, "name");
+    if (input.description !== undefined) f.description = input.description;
     if (input.mode) f.mode = input.mode;
     if (input.accessMode) f.accessMode = input.accessMode;
     if (input.successAction) f.successAction = input.successAction;
     if (input.successMessage !== undefined)
       f.successMessage = input.successMessage;
     if (input.redirectUrl !== undefined) f.redirectUrl = input.redirectUrl;
+    if (input.branding !== undefined) {
+      f.branding = {
+        logoUrl:
+          input.branding.logoUrl !== undefined
+            ? input.branding.logoUrl
+            : (f.branding?.logoUrl ?? null),
+        primaryColor:
+          input.branding.primaryColor ?? f.branding?.primaryColor ?? "#4F7A6A",
+        secondaryColor:
+          input.branding.secondaryColor ??
+          f.branding?.secondaryColor ??
+          "#94B3A7",
+      };
+    }
+    if (input.limitOneResponsePerEmail !== undefined)
+      f.limitOneResponsePerEmail = Boolean(input.limitOneResponsePerEmail);
+    if (input.previewLanguage !== undefined)
+      f.previewLanguage = input.previewLanguage;
     if (input.responsibleUserId !== undefined)
       f.responsibleUserId = input.responsibleUserId;
     if (input.restrictedToken !== undefined)
@@ -255,9 +312,11 @@ export class FormService {
         "Restricted token expiry is invalid.",
       );
     if (input.fields) draft.fields = structuredClone(input.fields);
+    if (input.pages) draft.pages = structuredClone(input.pages);
     if (input.rules) draft.rules = structuredClone(input.rules);
     if (input.captureRecipe)
       draft.captureRecipe = structuredClone(input.captureRecipe);
+    f.updatedAt = new Date();
     this.support.audit(actor, "FORM.UPDATED", "CrmForm", f.id, before, {
       ...f,
       restrictedTokenHash: f.restrictedTokenHash ? "[REDACTED]" : null,
@@ -275,43 +334,69 @@ export class FormService {
       const draft = f.currentDraftVersionId
         ? this.version(actor.workspaceId, f.currentDraftVersionId)
         : null;
-      if (!draft || draft.status !== "DRAFT")
-        throw conflict("FORM_VALIDATION_FAILED", "No draft version exists.");
-      this.validateVersion(f, draft);
-      this.validateCaptureTargets(f, draft);
-      if (f.publishedVersionId) {
-        const old = this.version(actor.workspaceId, f.publishedVersionId);
-        old.status = "SUPERSEDED";
+      if (draft && draft.status === "DRAFT") {
+        this.validateVersion(f, draft);
+        this.validateCaptureTargets(f, draft);
+        this.validateCapturePipelines(f.workspaceId, draft.captureRecipe);
+        if (f.publishedVersionId) {
+          const old = this.version(actor.workspaceId, f.publishedVersionId);
+          old.status = "SUPERSEDED";
+        }
+        draft.status = "PUBLISHED";
+        draft.publishedAt = new Date();
+        f.publishedVersionId = draft.id;
+        f.currentDraftVersionId = null;
+        f.status = "PUBLISHED";
+        f.updatedAt = new Date();
+        this.support.audit(actor, "FORM.PUBLISHED", "CrmForm", f.id, null, {
+          version: draft.versionNumber,
+        });
+        this.support.event(actor, "FORM_PUBLISHED", "FORM", f.id, {
+          version: draft.versionNumber,
+        });
+        return this.safeForm(f, true);
       }
-      draft.status = "PUBLISHED";
-      draft.publishedAt = new Date();
-      f.publishedVersionId = draft.id;
-      f.currentDraftVersionId = null;
-      f.status = "PUBLISHED";
-      this.support.audit(actor, "FORM.PUBLISHED", "CrmForm", f.id, null, {
-        version: draft.versionNumber,
-      });
-      this.support.event(actor, "FORM_PUBLISHED", "FORM", f.id, {
-        version: draft.versionNumber,
-      });
-      return f;
+      if (f.publishedVersionId && f.status !== "PUBLISHED") {
+        const existingPublished = this.version(
+          actor.workspaceId,
+          f.publishedVersionId,
+        );
+        this.validateVersion(f, existingPublished);
+        this.validateCaptureTargets(f, existingPublished);
+        this.validateCapturePipelines(
+          f.workspaceId,
+          existingPublished.captureRecipe,
+        );
+        f.status = "PUBLISHED";
+        f.updatedAt = new Date();
+        this.support.audit(actor, "FORM.PUBLISHED", "CrmForm", f.id, null, {
+          version: existingPublished.versionNumber,
+        });
+        this.support.event(actor, "FORM_PUBLISHED", "FORM", f.id, {
+          version: existingPublished.versionNumber,
+        });
+        return this.safeForm(f, true);
+      }
+      throw conflict("FORM_VALIDATION_FAILED", "No draft version exists.");
     });
   }
   unpublish(actor: ActorContext, id: string) {
     const f = this.form(actor.workspaceId, id);
     this.support.requireRecord(actor, "form.unpublish", f.responsibleUserId);
     f.status = "UNPUBLISHED";
+    f.updatedAt = new Date();
     this.support.audit(actor, "FORM.UNPUBLISHED", "CrmForm", f.id);
     this.support.event(actor, "FORM_UNPUBLISHED", "FORM", f.id);
-    return f;
+    return this.safeForm(f, false);
   }
   archive(actor: ActorContext, id: string) {
     const f = this.form(actor.workspaceId, id);
     this.support.requireRecord(actor, "form.archive", f.responsibleUserId);
     f.status = "ARCHIVED";
+    f.updatedAt = new Date();
     this.support.audit(actor, "FORM.ARCHIVED", "CrmForm", f.id);
     this.support.event(actor, "FORM_ARCHIVED", "FORM", f.id);
-    return f;
+    return this.safeForm(f, false);
   }
   listSubmissions(actor: ActorContext, formId: string) {
     const f = this.form(actor.workspaceId, formId);
@@ -320,9 +405,9 @@ export class FormService {
       "form.read_submission",
       f.responsibleUserId,
     );
-    return this.store.state.crmFormSubmissions.filter(
-      (x) => x.workspaceId === actor.workspaceId && x.formId === formId,
-    );
+    return this.store.state.crmFormSubmissions
+      .filter((x) => x.workspaceId === actor.workspaceId && x.formId === formId)
+      .map((x) => this.enrichSubmission(x));
   }
   getSubmission(actor: ActorContext, formId: string, submissionId: string) {
     const f = this.form(actor.workspaceId, formId);
@@ -343,7 +428,7 @@ export class FormService {
         "Submission was not found.",
         404,
       );
-    return s;
+    return this.enrichSubmission(s);
   }
   publicSchema(
     publicKey: string,
@@ -357,12 +442,28 @@ export class FormService {
       throw new AppError("FORM_NOT_PUBLISHED", "Form is not published.", 404);
     this.verifyAccess(f, sessionUserId, restrictedToken);
     const v = this.version(f.workspaceId, f.publishedVersionId!);
+    const sessionUser = sessionUserId
+      ? this.store.state.users.find(
+          (u) => u.id === sessionUserId && !u.isDeleted,
+        )
+      : undefined;
     return {
       publicKey: f.publicKey,
       name: f.name,
+      description: f.description ?? null,
       mode: f.mode,
+      accessMode: f.accessMode,
+      branding: f.branding ?? {
+        logoUrl: null,
+        primaryColor: "#4F7A6A",
+        secondaryColor: "#94B3A7",
+      },
+      limitOneResponsePerEmail: Boolean(f.limitOneResponsePerEmail),
+      previewLanguage: f.previewLanguage ?? "en",
+      prefilledEmail: sessionUser?.email ?? null,
       version: v.versionNumber,
       fields: structuredClone(v.fields),
+      pages: structuredClone(v.pages ?? []),
       rules: structuredClone(v.rules),
       successAction: f.successAction,
       successMessage: f.successMessage,
@@ -375,11 +476,13 @@ export class FormService {
     options: {
       idempotencyKey?: string;
       sessionUserId?: string;
+      respondentEmail?: string;
       restrictedToken?: string;
       fileIds?: string[];
       uploadOwnerToken?: string;
       protectionToken?: string;
       attribution?: Record<string, unknown>;
+      processImmediately?: boolean;
     } = {},
   ) {
     const f = this.store.state.crmForms.find(
@@ -389,16 +492,50 @@ export class FormService {
       throw new AppError("FORM_NOT_PUBLISHED", "Form is not published.", 404);
     this.verifyAccess(f, options.sessionUserId, options.restrictedToken);
     if (f.spamPolicy)
-      this.protection
-        .get(f.spamPolicy.adapterKey)
-        .verify({
-          token: options.protectionToken,
-          publicKey: f.publicKey,
-          payload,
-          config: f.spamPolicy.config,
-        });
+      this.protection.get(f.spamPolicy.adapterKey).verify({
+        token: options.protectionToken,
+        publicKey: f.publicKey,
+        payload,
+        config: f.spamPolicy.config,
+      });
     const v = this.version(f.workspaceId, f.publishedVersionId!);
-    const clean = this.validatePayload(v, payload);
+    const sessionUser = options.sessionUserId
+      ? this.store.state.users.find(
+          (u) => u.id === options.sessionUserId && !u.isDeleted,
+        )
+      : undefined;
+    const sessionEmail = sessionUser?.email?.trim() ?? "";
+    const rawRespondentEmail = sessionEmail
+      ? sessionEmail
+      : typeof options.respondentEmail === "string" &&
+          options.respondentEmail.trim()
+        ? options.respondentEmail.trim()
+        : typeof payload.respondentEmail === "string" &&
+            payload.respondentEmail.trim()
+          ? payload.respondentEmail.trim()
+          : "";
+    const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (
+      f.accessMode === "AUTHENTICATED" &&
+      (!rawRespondentEmail || !emailPattern.test(rawRespondentEmail))
+    ) {
+      throw badRequest(
+        "FORM_EMAIL_REQUIRED",
+        "A valid respondent email address is required for this form.",
+      );
+    }
+    const normalizedRespondentEmail =
+      rawRespondentEmail && emailPattern.test(rawRespondentEmail)
+        ? rawRespondentEmail.toLowerCase()
+        : null;
+    const hasExplicitRespondentEmailField = v.fields.some(
+      (field) => field.key === "respondentEmail",
+    );
+    const fieldPayload: Record<string, unknown> = { ...payload };
+    if (!hasExplicitRespondentEmailField) {
+      delete fieldPayload.respondentEmail;
+    }
+    const clean = this.validatePayload(v, fieldPayload);
     const attribution = this.cleanAttribution(options.attribution);
     for (const fileId of options.fileIds ?? []) {
       const file = this.store.state.crmFormUploads.find(
@@ -431,6 +568,7 @@ export class FormService {
     }
     const requestHash = stableHash({
       payload: clean,
+      respondentEmail: normalizedRespondentEmail,
       fileIds: options.fileIds ?? [],
       attribution,
     });
@@ -449,6 +587,23 @@ export class FormService {
           );
         return existing;
       }
+    }
+    const effectiveEmail =
+      normalizedRespondentEmail ??
+      this.extractEmailFromValues(v.fields, clean);
+    if (f.limitOneResponsePerEmail && effectiveEmail) {
+      const duplicate = this.store.state.crmFormSubmissions.some(
+        (x) =>
+          x.workspaceId === f.workspaceId &&
+          x.formId === f.id &&
+          x.submissionState === "SUBMITTED" &&
+          this.submissionEmail(x, v.fields) === effectiveEmail,
+      );
+      if (duplicate)
+        throw conflict(
+          "FORM_DUPLICATE_SUBMISSION",
+          "This email address has already submitted a response to this form.",
+        );
     }
     const consentEvidence = v.fields
       .filter((x) => x.type === "CONSENT" && clean[x.key] === true)
@@ -470,6 +625,7 @@ export class FormService {
       formVersionId: v.id,
       submissionState: "SUBMITTED",
       processingStatus: f.mode === "CRM_CAPTURE" ? "PENDING" : "NOT_REQUIRED",
+      respondentEmail: normalizedRespondentEmail,
       values: structuredClone(clean),
       consentEvidence,
       attribution,
@@ -489,8 +645,8 @@ export class FormService {
       row.id,
       { formId: f.id, formVersionId: v.id },
     );
-    if (f.mode === "CRM_CAPTURE")
-      this.store.state.backgroundJobs.push({
+    if (f.mode === "CRM_CAPTURE") {
+      const job: BackgroundJob = {
         id: this.store.id(),
         workspaceId: f.workspaceId,
         type: "FORM_PROCESS_SUBMISSION",
@@ -501,7 +657,12 @@ export class FormService {
         runAt: new Date(),
         payload: { submissionId: row.id },
         lastError: null,
-      });
+      };
+      this.store.state.backgroundJobs.push(job);
+      if (options.processImmediately) {
+        this.processSubmissionSafely(row, job);
+      }
+    }
     return row;
   }
   createDraft(
@@ -515,6 +676,11 @@ export class FormService {
     if (!f)
       throw new AppError("FORM_NOT_PUBLISHED", "Form is not published.", 404);
     this.verifyAccess(f, options.sessionUserId, options.restrictedToken);
+    const sessionUser = options.sessionUserId
+      ? this.store.state.users.find(
+          (u) => u.id === options.sessionUserId && !u.isDeleted,
+        )
+      : undefined;
     const token = crypto.randomUUID() + crypto.randomUUID();
     const row: FormSubmission = {
       id: this.store.id(),
@@ -523,6 +689,9 @@ export class FormService {
       formVersionId: f.publishedVersionId!,
       submissionState: "DRAFT",
       processingStatus: "NOT_REQUIRED",
+      respondentEmail: sessionUser?.email?.trim()
+        ? sessionUser.email.trim().toLowerCase()
+        : null,
       values: {},
       consentEvidence: [],
       fileIds: [],
@@ -561,11 +730,45 @@ export class FormService {
     s.values = { ...s.values, ...structuredClone(values) };
     return s;
   }
-  finalizeDraft(id: string, token: string) {
+  finalizeDraft(
+    id: string,
+    token: string,
+    options: { processImmediately?: boolean; sessionUserId?: string } = {},
+  ) {
     const s = this.updateDraftSubmission(id, token, {});
     const f = this.form(s.workspaceId, s.formId);
     const v = this.version(s.workspaceId, s.formVersionId);
-    s.values = this.validatePayload(v, s.values);
+    const sessionUser = options.sessionUserId
+      ? this.store.state.users.find(
+          (u) => u.id === options.sessionUserId && !u.isDeleted,
+        )
+      : undefined;
+    const sessionEmail = sessionUser?.email?.trim() ?? "";
+    const rawEmail = sessionEmail
+      ? sessionEmail
+      : typeof s.respondentEmail === "string" && s.respondentEmail.trim()
+        ? s.respondentEmail.trim()
+        : typeof s.values.respondentEmail === "string" &&
+            s.values.respondentEmail.trim()
+          ? s.values.respondentEmail.trim()
+          : "";
+    const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (
+      f.accessMode === "AUTHENTICATED" &&
+      (!rawEmail || !emailPattern.test(rawEmail))
+    ) {
+      throw badRequest(
+        "FORM_EMAIL_REQUIRED",
+        "A valid respondent email address is required for this form.",
+      );
+    }
+    s.respondentEmail =
+      rawEmail && emailPattern.test(rawEmail) ? rawEmail.toLowerCase() : null;
+    const fieldValues = { ...s.values };
+    if (!v.fields.some((field) => field.key === "respondentEmail")) {
+      delete fieldValues.respondentEmail;
+    }
+    s.values = this.validatePayload(v, fieldValues);
     s.consentEvidence = v.fields
       .filter((x) => x.type === "CONSENT" && s.values[x.key] === true)
       .map((x) => ({
@@ -587,22 +790,29 @@ export class FormService {
       s.id,
       { formId: f.id, formVersionId: v.id },
     );
-    if (
-      f.mode === "CRM_CAPTURE" &&
-      !this.store.state.backgroundJobs.some((x) => x.key === `form:${s.id}`)
-    )
-      this.store.state.backgroundJobs.push({
-        id: this.store.id(),
-        workspaceId: f.workspaceId,
-        type: "FORM_PROCESS_SUBMISSION",
-        key: `form:${s.id}`,
-        status: "PENDING",
-        attempts: 0,
-        maxAttempts: 5,
-        runAt: new Date(),
-        payload: { submissionId: s.id },
-        lastError: null,
-      });
+    if (f.mode === "CRM_CAPTURE") {
+      let job = this.store.state.backgroundJobs.find(
+        (x) => x.key === `form:${s.id}`,
+      );
+      if (!job) {
+        job = {
+          id: this.store.id(),
+          workspaceId: f.workspaceId,
+          type: "FORM_PROCESS_SUBMISSION",
+          key: `form:${s.id}`,
+          status: "PENDING",
+          attempts: 0,
+          maxAttempts: 5,
+          runAt: new Date(),
+          payload: { submissionId: s.id },
+          lastError: null,
+        };
+        this.store.state.backgroundJobs.push(job);
+      }
+      if (options.processImmediately) {
+        this.processSubmissionSafely(s, job);
+      }
+    }
     return s;
   }
   initiateUpload(
@@ -867,7 +1077,12 @@ export class FormService {
     );
     return s;
   }
-  retry(actor: ActorContext, formId: string, submissionId: string) {
+  retry(
+    actor: ActorContext,
+    formId: string,
+    submissionId: string,
+    options: { processImmediately?: boolean } = {},
+  ) {
     const f = this.form(actor.workspaceId, formId);
     this.support.requireRecord(
       actor,
@@ -894,12 +1109,12 @@ export class FormService {
     for (const outcome of Object.values(s.stepOutcomes))
       if (outcome.status === "FAILED") delete outcome.error;
     s.processingStatus = "PENDING";
-    const existing = this.store.state.backgroundJobs.find(
+    let job = this.store.state.backgroundJobs.find(
       (x) =>
         x.key === `form:${s.id}` && ["PENDING", "RUNNING"].includes(x.status),
     );
-    if (!existing)
-      this.store.state.backgroundJobs.push({
+    if (!job) {
+      job = {
         id: this.store.id(),
         workspaceId: s.workspaceId,
         type: "FORM_PROCESS_SUBMISSION",
@@ -910,7 +1125,12 @@ export class FormService {
         runAt: new Date(),
         payload: { submissionId: s.id },
         lastError: null,
-      });
+      };
+      this.store.state.backgroundJobs.push(job);
+    }
+    if (options.processImmediately) {
+      this.processSubmissionSafely(s, job);
+    }
     return s;
   }
 
@@ -919,15 +1139,19 @@ export class FormService {
     s: FormSubmission,
     step: CaptureStep,
   ): { entityId: string; action: "CREATED" | "MATCHED" | "UPDATED" } {
+    const resolveSource = (source: string): unknown =>
+      source === "respondentEmail"
+        ? (s.respondentEmail ?? s.values.respondentEmail)
+        : s.values[source];
     const mapped = Object.fromEntries(
       Object.entries(step.mappings).map(([target, source]) => [
         target,
-        s.values[source],
+        resolveSource(source),
       ]),
     );
     const customFields = Object.fromEntries(
       Object.entries(mapped)
-        .filter(([key]) => key.startsWith("custom."))
+        .filter(([key, value]) => key.startsWith("custom.") && value !== undefined && value !== "")
         .map(([key, value]) => [key.slice(7), value]),
     );
     const responsibleUserId = this.resolveAssignee(
@@ -936,15 +1160,31 @@ export class FormService {
       step,
       actor.user.id,
     );
+    const cleanString = (v: unknown) =>
+      typeof v === "string"
+        ? v.trim()
+        : typeof v === "number" || typeof v === "boolean"
+          ? String(v)
+          : "";
+    const splitName = (full: string) => {
+      const parts = full.trim().split(/\s+/).filter(Boolean);
+      return {
+        firstName: parts[0] ?? "",
+        lastName: parts.slice(1).join(" "),
+      };
+    };
+    const parseAmount = (v: unknown): number | undefined => {
+      if (typeof v === "number" && Number.isFinite(v)) return v;
+      if (typeof v === "string" && v.trim()) {
+        const parsed = Number(v.replace(/[^0-9.-]/g, ""));
+        if (Number.isFinite(parsed)) return parsed;
+      }
+      return undefined;
+    };
     if (step.entityType === "CONTACT") {
-      const email =
-        typeof mapped.email === "string"
-          ? mapped.email.trim().toLowerCase()
-          : null;
-      const phone =
-        typeof mapped.phone === "string"
-          ? mapped.phone.replace(/\D/g, "")
-          : null;
+      const email = cleanString(mapped.email).toLowerCase() || null;
+      const phoneRaw = cleanString(mapped.phone);
+      const phone = phoneRaw ? phoneRaw.replace(/\D/g, "") : null;
       const matches = new Set<string>();
       for (const c of this.store.state.crmContactCommunications)
         if (
@@ -964,6 +1204,11 @@ export class FormService {
         matches.size === 1
           ? this.store.state.crmContacts.find((x) => x.id === [...matches][0])
           : null;
+      const nameParts = splitName(cleanString(mapped.name));
+      const firstName =
+        cleanString(mapped.firstName) || nameParts.firstName || "Form";
+      const lastName =
+        cleanString(mapped.lastName) || nameParts.lastName || "Submitter";
       if (existing && step.duplicateStrategy === "UPDATE_MATCHED") {
         this.crmCore.updateRecord(
           actor.user,
@@ -972,8 +1217,8 @@ export class FormService {
           existing.id,
           {
             expectedVersion: existing.version,
-            firstName: String(mapped.firstName ?? existing.firstName),
-            lastName: String(mapped.lastName ?? existing.lastName),
+            firstName: cleanString(mapped.firstName) || nameParts.firstName || existing.firstName,
+            lastName: cleanString(mapped.lastName) || nameParts.lastName || existing.lastName,
             customFields,
           },
           `${s.id}:${step.key}:update`,
@@ -995,12 +1240,12 @@ export class FormService {
         actor.user,
         actor.workspaceId,
         {
-          firstName: String(mapped.firstName ?? "Form"),
-          lastName: String(mapped.lastName ?? "Submitter"),
+          firstName,
+          lastName,
           responsibleUserId,
           communications: [
-            ...(email ? [{ type: "EMAIL" as const, value: email }] : []),
-            ...(phone ? [{ type: "PHONE" as const, value: phone }] : []),
+            ...(email ? [{ type: "EMAIL" as const, value: email, isPrimary: true }] : []),
+            ...(phoneRaw ? [{ type: "PHONE" as const, value: phoneRaw, isPrimary: true }] : []),
           ],
           forceCreate: step.duplicateStrategy === "ALWAYS_CREATE_NEW",
           customFields,
@@ -1009,7 +1254,10 @@ export class FormService {
       return { entityId: contact.id, action: "CREATED" };
     }
     if (step.entityType === "COMPANY") {
-      const name = String(mapped.name ?? mapped.companyName ?? "Form Company");
+      const name =
+        cleanString(mapped.name) ||
+        cleanString(mapped.companyName) ||
+        "Form Company";
       const existing = this.store.state.crmCompanies.find(
         (x) =>
           x.workspaceId === actor.workspaceId &&
@@ -1055,7 +1303,8 @@ export class FormService {
           (x) =>
             x.id === step.pipelineId &&
             x.workspaceId === actor.workspaceId &&
-            x.entityType === "DEAL",
+            x.entityType === "DEAL" &&
+            x.isActive,
         )
       )
         throw conflict(
@@ -1068,44 +1317,347 @@ export class FormService {
           (x) =>
             x.id === step.stageId &&
             x.workspaceId === actor.workspaceId &&
-            x.pipelineId === step.pipelineId,
+            x.isActive &&
+            (!step.pipelineId || x.pipelineId === step.pipelineId),
         )
       )
         throw conflict("FORM_PIPELINE_STAGE_INVALID", "Deal stage is invalid.");
+      const dealTitle =
+        cleanString(mapped.title) ||
+        cleanString(mapped.companyName) ||
+        cleanString(mapped.company) ||
+        cleanString(mapped.name) ||
+        "Form inquiry";
+      if (step.duplicateStrategy !== "ALWAYS_CREATE_NEW") {
+        const existingDeal = this.store.state.crmDeals.find(
+          (x) =>
+            x.workspaceId === actor.workspaceId &&
+            !x.isDeleted &&
+            (!step.pipelineId || x.pipelineId === step.pipelineId) &&
+            x.title.toLowerCase() === dealTitle.toLowerCase(),
+        );
+        if (existingDeal && step.duplicateStrategy === "UPDATE_MATCHED") {
+          const amount = parseAmount(mapped.amount);
+          this.crmCore.updateRecord(
+            actor.user,
+            actor.workspaceId,
+            "DEAL",
+            existingDeal.id,
+            {
+              expectedVersion: existingDeal.version,
+              title: dealTitle,
+              ...(amount !== undefined ? { amount } : {}),
+              ...(cleanString(mapped.currencyCode)
+                ? { currencyCode: cleanString(mapped.currencyCode).toUpperCase() }
+                : {}),
+              ...(cleanString(mapped.sourceDescription) || cleanString(mapped.comments)
+                ? {
+                    sourceDescription:
+                      cleanString(mapped.sourceDescription) ||
+                      cleanString(mapped.comments),
+                  }
+                : {}),
+              ...(Object.keys(customFields).length ? { customFields } : {}),
+            },
+            `${s.id}:${step.key}:update`,
+          );
+          return { entityId: existingDeal.id, action: "UPDATED" };
+        }
+        if (existingDeal) {
+          return { entityId: existingDeal.id, action: "MATCHED" };
+        }
+        if (
+          step.duplicateStrategy === "USE_EXISTING" ||
+          step.duplicateStrategy === "UPDATE_MATCHED"
+        ) {
+          throw conflict("FORM_MATCH_NOT_FOUND", "No Deal matched submission.");
+        }
+      }
       const contactBinding = [...this.store.state.crmFormEntityBindings]
         .reverse()
         .find((x) => x.submissionId === s.id && x.entityType === "CONTACT");
       const companyBinding = [...this.store.state.crmFormEntityBindings]
         .reverse()
         .find((x) => x.submissionId === s.id && x.entityType === "COMPANY");
+      let contactIds = contactBinding ? [contactBinding.entityId] : [];
+      let companyId = companyBinding?.entityId ?? null;
+      if (!companyId && contactIds.length === 0) {
+        const companyName =
+          cleanString(mapped.companyName) || cleanString(mapped.company);
+        if (companyName) {
+          const existingCompany = this.store.state.crmCompanies.find(
+            (x) =>
+              x.workspaceId === actor.workspaceId &&
+              !x.isDeleted &&
+              x.name.toLowerCase() === companyName.toLowerCase(),
+          );
+          if (existingCompany) {
+            companyId = existingCompany.id;
+          } else {
+            companyId = this.crmCore.createCompany(actor.user, actor.workspaceId, {
+              name: companyName,
+              responsibleUserId,
+              forceCreate: true,
+            }).id;
+          }
+        }
+        const email =
+          (cleanString(mapped.email) || s.respondentEmail || "").toLowerCase() ||
+          null;
+        const phoneRaw = cleanString(mapped.phone);
+        const phoneDigits = phoneRaw ? phoneRaw.replace(/\D/g, "") : null;
+        const nameParts = splitName(cleanString(mapped.name));
+        const hasContactDetails = Boolean(
+          email ||
+            phoneRaw ||
+            cleanString(mapped.firstName) ||
+            cleanString(mapped.lastName) ||
+            nameParts.firstName,
+        );
+        if (hasContactDetails || !companyId) {
+          let matchedContactId: string | null = null;
+          if (email || phoneDigits) {
+            for (const c of this.store.state.crmContactCommunications) {
+              if (
+                c.workspaceId === actor.workspaceId &&
+                ((email && c.type === "EMAIL" && c.normalizedValue === email) ||
+                  (phoneDigits &&
+                    c.type === "PHONE" &&
+                    c.normalizedValue.replace(/\D/g, "") === phoneDigits))
+              ) {
+                matchedContactId = c.contactId;
+                break;
+              }
+            }
+          }
+          if (matchedContactId) {
+            contactIds = [matchedContactId];
+          } else {
+            const firstName =
+              cleanString(mapped.firstName) ||
+              nameParts.firstName ||
+              (email ? email.split("@")[0] : "") ||
+              "Form";
+            const lastName =
+              cleanString(mapped.lastName) || nameParts.lastName || "Respondent";
+            const createdContact = this.crmCore.createContact(
+              actor.user,
+              actor.workspaceId,
+              {
+                firstName,
+                lastName,
+                responsibleUserId,
+                communications: [
+                  ...(email
+                    ? [{ type: "EMAIL" as const, value: email, isPrimary: true }]
+                    : []),
+                  ...(phoneRaw
+                    ? [{ type: "PHONE" as const, value: phoneRaw, isPrimary: true }]
+                    : []),
+                ],
+                forceCreate: true,
+              },
+            );
+            contactIds = [createdContact.id];
+          }
+        }
+      }
+      const amount = parseAmount(mapped.amount);
+      const currencyCode = cleanString(mapped.currencyCode).toUpperCase();
+      const sourceDescription =
+        cleanString(mapped.sourceDescription) || cleanString(mapped.comments);
       const deal = this.crm.createDeal(
         actor.user,
         actor.workspaceId,
         {
-          title: String(mapped.title ?? "Form inquiry"),
+          title: dealTitle,
           responsibleUserId,
           pipelineId: step.pipelineId,
           stageId: step.stageId,
-          contactIds: contactBinding ? [contactBinding.entityId] : [],
-          companyId: companyBinding?.entityId ?? null,
-          customFields,
+          ...(amount !== undefined ? { amount } : {}),
+          ...(currencyCode ? { currencyCode } : {}),
+          ...(sourceDescription ? { sourceDescription } : {}),
+          ...(cleanString(mapped.utmSource) || s.attribution?.utmSource
+            ? { utmSource: cleanString(mapped.utmSource) || s.attribution?.utmSource }
+            : {}),
+          ...(cleanString(mapped.utmMedium) || s.attribution?.utmMedium
+            ? { utmMedium: cleanString(mapped.utmMedium) || s.attribution?.utmMedium }
+            : {}),
+          ...(cleanString(mapped.utmCampaign) || s.attribution?.utmCampaign
+            ? {
+                utmCampaign:
+                  cleanString(mapped.utmCampaign) || s.attribution?.utmCampaign,
+              }
+            : {}),
+          contactIds,
+          companyId,
+          ...(Object.keys(customFields).length ? { customFields } : {}),
         },
         `${s.id}:${step.key}`,
       );
       return { entityId: deal.id, action: "CREATED" };
     }
     if (step.entityType === "LEAD") {
+      if (
+        step.pipelineId &&
+        !this.store.state.crmPipelines.some(
+          (x) =>
+            x.id === step.pipelineId &&
+            x.workspaceId === actor.workspaceId &&
+            x.entityType === "LEAD" &&
+            x.isActive,
+        )
+      )
+        throw conflict(
+          "FORM_PIPELINE_STAGE_INVALID",
+          "Lead pipeline is invalid.",
+        );
+      if (
+        step.stageId &&
+        !this.store.state.crmStages.some(
+          (x) =>
+            x.id === step.stageId &&
+            x.workspaceId === actor.workspaceId &&
+            x.isActive &&
+            (!step.pipelineId || x.pipelineId === step.pipelineId),
+        )
+      )
+        throw conflict("FORM_PIPELINE_STAGE_INVALID", "Lead stage is invalid.");
+      const email = cleanString(mapped.email).toLowerCase() || null;
+      const phoneRaw = cleanString(mapped.phone);
+      const phoneDigits = phoneRaw ? phoneRaw.replace(/\D/g, "") : null;
+      const nameParts = splitName(cleanString(mapped.name));
+      const firstName = cleanString(mapped.firstName) || nameParts.firstName;
+      const lastName = cleanString(mapped.lastName) || nameParts.lastName;
+      const companyName =
+        cleanString(mapped.companyName) || cleanString(mapped.company) || null;
+      const sourceDescription =
+        cleanString(mapped.sourceDescription) ||
+        cleanString(mapped.comments) ||
+        null;
+      const estimatedAmount = parseAmount(
+        mapped.estimatedAmount ?? mapped.amount,
+      );
+      const currencyCode = cleanString(mapped.currencyCode).toUpperCase() || null;
+      const leadTitle =
+        cleanString(mapped.title) ||
+        cleanString(mapped.name) ||
+        [firstName, lastName].filter(Boolean).join(" ") ||
+        companyName ||
+        email ||
+        "Form lead";
+      if (step.duplicateStrategy !== "ALWAYS_CREATE_NEW" && (email || phoneDigits)) {
+        const matchedIds = new Set<string>();
+        for (const c of this.store.state.crmLeadCommunications) {
+          if (
+            c.workspaceId === actor.workspaceId &&
+            ((email && c.type === "EMAIL" && c.normalizedValue === email) ||
+              (phoneDigits &&
+                c.type === "PHONE" &&
+                c.normalizedValue.replace(/\D/g, "") === phoneDigits))
+          ) {
+            matchedIds.add(c.leadId);
+          }
+        }
+        const existingLead = [...matchedIds]
+          .map((leadId) =>
+            this.store.state.crmLeads.find(
+              (x) =>
+                x.id === leadId &&
+                x.workspaceId === actor.workspaceId &&
+                !x.isDeleted,
+            ),
+          )
+          .find(Boolean);
+        if (existingLead && step.duplicateStrategy === "UPDATE_MATCHED") {
+          this.crmCore.updateRecord(
+            actor.user,
+            actor.workspaceId,
+            "LEAD",
+            existingLead.id,
+            {
+              expectedVersion: existingLead.version,
+              title: leadTitle,
+              ...(firstName ? { firstName } : {}),
+              ...(lastName ? { lastName } : {}),
+              ...(companyName ? { companyName } : {}),
+              ...(sourceDescription ? { sourceDescription } : {}),
+              ...(estimatedAmount !== undefined ? { estimatedAmount } : {}),
+              ...(currencyCode ? { currencyCode } : {}),
+              ...(Object.keys(customFields).length ? { customFields } : {}),
+            },
+            `${s.id}:${step.key}:update`,
+          );
+          return { entityId: existingLead.id, action: "UPDATED" };
+        }
+        if (existingLead) {
+          return { entityId: existingLead.id, action: "MATCHED" };
+        }
+        if (
+          step.duplicateStrategy === "USE_EXISTING" ||
+          step.duplicateStrategy === "UPDATE_MATCHED"
+        ) {
+          throw conflict("FORM_MATCH_NOT_FOUND", "No Lead matched submission.");
+        }
+      } else if (
+        step.duplicateStrategy === "USE_EXISTING" ||
+        step.duplicateStrategy === "UPDATE_MATCHED"
+      ) {
+        throw conflict("FORM_MATCH_NOT_FOUND", "No Lead matched submission.");
+      }
+      const communications = [
+        ...(email
+          ? [{ type: "EMAIL" as const, value: email, isPrimary: true }]
+          : []),
+        ...(phoneRaw
+          ? [{ type: "PHONE" as const, value: phoneRaw, isPrimary: true }]
+          : []),
+      ];
       const lead = this.crm.createLead(
         actor.user,
         actor.workspaceId,
         {
-          title: String(mapped.title ?? "Form lead"),
-          firstName: String(mapped.firstName ?? ""),
-          lastName: String(mapped.lastName ?? ""),
+          title: leadTitle,
+          firstName,
+          lastName,
+          companyName,
+          sourceDescription,
+          ...(estimatedAmount !== undefined ? { estimatedAmount } : {}),
+          ...(currencyCode ? { currencyCode } : {}),
+          ...(cleanString(mapped.addressLine1)
+            ? { addressLine1: cleanString(mapped.addressLine1) }
+            : {}),
+          ...(cleanString(mapped.addressLine2)
+            ? { addressLine2: cleanString(mapped.addressLine2) }
+            : {}),
+          ...(cleanString(mapped.city) ? { city: cleanString(mapped.city) } : {}),
+          ...(cleanString(mapped.stateOrProvince)
+            ? { stateOrProvince: cleanString(mapped.stateOrProvince) }
+            : {}),
+          ...(cleanString(mapped.postalCode)
+            ? { postalCode: cleanString(mapped.postalCode) }
+            : {}),
+          ...(cleanString(mapped.countryCode)
+            ? { countryCode: cleanString(mapped.countryCode) }
+            : {}),
+          ...(cleanString(mapped.utmSource) || s.attribution?.utmSource
+            ? { utmSource: cleanString(mapped.utmSource) || s.attribution?.utmSource }
+            : {}),
+          ...(cleanString(mapped.utmMedium) || s.attribution?.utmMedium
+            ? { utmMedium: cleanString(mapped.utmMedium) || s.attribution?.utmMedium }
+            : {}),
+          ...(cleanString(mapped.utmCampaign) || s.attribution?.utmCampaign
+            ? {
+                utmCampaign:
+                  cleanString(mapped.utmCampaign) || s.attribution?.utmCampaign,
+              }
+            : {}),
           responsibleUserId,
           pipelineId: step.pipelineId,
           stageId: step.stageId,
-          customFields,
+          communications,
+          forceCreate: true,
+          ...(Object.keys(customFields).length ? { customFields } : {}),
         },
         `${s.id}:${step.key}`,
       );
@@ -1252,12 +1804,129 @@ export class FormService {
     if (a.mode === "AUTOMATION_RESOLVER") return active(a.resolvedUserId);
     return fallback;
   }
+  private validateCapturePipelines(workspaceId: string, steps: CaptureStep[]) {
+    for (const step of steps) {
+      if (step.entityType !== "LEAD" && step.entityType !== "DEAL") continue;
+      if (step.pipelineId) {
+        const pipeline = this.store.state.crmPipelines.find(
+          (x) =>
+            x.id === step.pipelineId &&
+            x.workspaceId === workspaceId &&
+            x.entityType === step.entityType &&
+            x.isActive,
+        );
+        if (!pipeline)
+          throw badRequest(
+            "FORM_PIPELINE_STAGE_INVALID",
+            `${step.entityType} pipeline is invalid or does not belong to this workspace.`,
+          );
+      }
+      if (step.stageId) {
+        const stage = this.store.state.crmStages.find(
+          (x) =>
+            x.id === step.stageId &&
+            x.workspaceId === workspaceId &&
+            x.isActive,
+        );
+        if (!stage)
+          throw badRequest(
+            "FORM_PIPELINE_STAGE_INVALID",
+            `${step.entityType} stage is invalid or does not belong to this workspace.`,
+          );
+        if (step.pipelineId && stage.pipelineId !== step.pipelineId)
+          throw badRequest(
+            "FORM_PIPELINE_STAGE_INVALID",
+            `${step.entityType} stage does not belong to the chosen pipeline.`,
+          );
+        const stagePipeline = this.store.state.crmPipelines.find(
+          (x) =>
+            x.id === stage.pipelineId &&
+            x.workspaceId === workspaceId &&
+            x.entityType === step.entityType &&
+            x.isActive,
+        );
+        if (!stagePipeline)
+          throw badRequest(
+            "FORM_PIPELINE_STAGE_INVALID",
+            `${step.entityType} stage does not match target entity type.`,
+          );
+      }
+    }
+  }
   private validateCaptureTargets(f: CrmForm, v: FormVersion) {
     const standard: Record<CaptureStep["entityType"], Set<string>> = {
-      CONTACT: new Set(["firstName", "lastName", "email", "phone"]),
-      COMPANY: new Set(["name", "companyName"]),
-      LEAD: new Set(["title", "firstName", "lastName"]),
-      DEAL: new Set(["title"]),
+      CONTACT: new Set([
+        "firstName",
+        "lastName",
+        "name",
+        "email",
+        "phone",
+        "addressLine1",
+        "addressLine2",
+        "city",
+        "stateOrProvince",
+        "postalCode",
+        "countryCode",
+      ]),
+      COMPANY: new Set([
+        "name",
+        "companyName",
+        "email",
+        "phone",
+        "addressLine1",
+        "addressLine2",
+        "city",
+        "stateOrProvince",
+        "postalCode",
+        "countryCode",
+      ]),
+      LEAD: new Set([
+        "title",
+        "name",
+        "firstName",
+        "lastName",
+        "email",
+        "phone",
+        "company",
+        "companyName",
+        "comments",
+        "sourceDescription",
+        "estimatedAmount",
+        "amount",
+        "currencyCode",
+        "sourceId",
+        "addressLine1",
+        "addressLine2",
+        "city",
+        "stateOrProvince",
+        "postalCode",
+        "countryCode",
+        "utmSource",
+        "utmMedium",
+        "utmCampaign",
+        "utmContent",
+        "utmTerm",
+      ]),
+      DEAL: new Set([
+        "title",
+        "name",
+        "firstName",
+        "lastName",
+        "email",
+        "phone",
+        "company",
+        "companyName",
+        "comments",
+        "sourceDescription",
+        "amount",
+        "currencyCode",
+        "sourceId",
+        "utmSource",
+        "utmMedium",
+        "utmCampaign",
+        "utmContent",
+        "utmTerm",
+      ]),
       ESTIMATE: new Set(["subject"]),
     };
     for (const step of v.captureRecipe)
@@ -1400,6 +2069,7 @@ export class FormService {
       if (
         field.hidden &&
         field.required &&
+        field.type.toUpperCase() !== "HIDDEN" &&
         !v.rules.some((r) => r.fieldKey === field.key && r.action === "SHOW")
       )
         throw badRequest(
@@ -1420,7 +2090,7 @@ export class FormService {
         );
       stepKeys.add(step.key);
       for (const source of Object.values(step.mappings))
-        if (!keys.has(source))
+        if (!keys.has(source) && source !== "respondentEmail")
           throw badRequest(
             "FORM_CAPTURE_MAPPING_INVALID",
             "Capture mapping references an unknown form field.",
@@ -1473,30 +2143,37 @@ export class FormService {
     for (const key of Object.keys(payload))
       if (!allowed.has(key))
         add(key, "UNKNOWN_FIELD", "Field is not part of the published form.");
-      else if (!visible.get(key))
+      else if (
+        !visible.get(key) &&
+        allowed.get(key)?.type.toUpperCase() !== "HIDDEN"
+      )
         add(
           key,
           "FIELD_NOT_ACTIVE",
           "Field is not active for this submission.",
         );
     for (const field of v.fields) {
+      const upperType = field.type.toUpperCase();
+      if (upperType === "SECTION_HEADER" || upperType === "PAGE_BREAK")
+        continue;
       const value = payload[field.key];
       const missing =
         value === undefined ||
         value === null ||
         value === "" ||
         (Array.isArray(value) && value.length === 0);
-      if (!visible.get(field.key)) continue;
+      if (!visible.get(field.key) && upperType !== "HIDDEN") continue;
       if (required.get(field.key) && missing) {
         add(field.key, "REQUIRED", "Field is required.");
         continue;
       }
       if (missing) continue;
-      if (field.multiple && !Array.isArray(value)) {
+      const isMulti = Boolean(field.multiple) || upperType === "CHECKBOXES";
+      if (isMulti && !Array.isArray(value)) {
         add(field.key, "TYPE", "Field must be an array.");
         continue;
       }
-      const values = field.multiple && Array.isArray(value) ? value : [value];
+      const values = isMulti && Array.isArray(value) ? value : [value];
       for (const item of values)
         this.validateFieldValue(
           field,
@@ -1525,6 +2202,8 @@ export class FormService {
   ) {
     const type = field.type.toUpperCase();
     const rules = field.validation ?? {};
+    if (type === "SECTION_HEADER" || type === "PAGE_BREAK" || type === "HIDDEN")
+      return;
     if (
       [
         "TEXT",
@@ -1534,7 +2213,12 @@ export class FormService {
         "URL",
         "DATE",
         "DATETIME",
+        "TIME",
+        "COLOR",
         "LIST",
+        "DROPDOWN",
+        "RADIO",
+        "CHECKBOXES",
         "MONEY",
       ].includes(type) &&
       typeof value !== "string"
@@ -1543,7 +2227,9 @@ export class FormService {
       return;
     }
     if (
-      ["INTEGER", "DECIMAL"].includes(type) &&
+      ["INTEGER", "DECIMAL", "NUMBER", "LINEAR_SCALE", "RATING"].includes(
+        type,
+      ) &&
       typeof value !== "number" &&
       typeof value !== "string"
     ) {
@@ -1586,18 +2272,51 @@ export class FormService {
       Number.isNaN(Date.parse(value))
     )
       add("DATETIME", "Datetime is invalid.");
-    if (["INTEGER", "DECIMAL", "MONEY"].includes(type)) {
+    if (
+      type === "TIME" &&
+      typeof value === "string" &&
+      !/^\d{2}:\d{2}(:\d{2})?$/.test(value)
+    )
+      add("TIME", "Time is invalid.");
+    if (
+      type === "COLOR" &&
+      typeof value === "string" &&
+      !/^#[0-9a-fA-F]{3,8}$/.test(value)
+    )
+      add("COLOR", "Color hex value is invalid.");
+    if (
+      ["INTEGER", "DECIMAL", "NUMBER", "MONEY", "LINEAR_SCALE", "RATING"].includes(
+        type,
+      )
+    ) {
       const raw = String(value);
       if (
         !/^-?\d+(\.\d+)?$/.test(raw) ||
-        (type === "INTEGER" && !/^-?\d+$/.test(raw))
+        (["INTEGER", "LINEAR_SCALE", "RATING"].includes(type) &&
+          !/^-?\d+$/.test(raw))
       )
         add("NUMBER", "Number is invalid.");
       else {
         const n = Number(raw);
-        if (typeof rules.min === "number" && n < rules.min)
+        const minBound =
+          typeof rules.min === "number"
+            ? rules.min
+            : type === "LINEAR_SCALE" && typeof field.scaleMin === "number"
+              ? field.scaleMin
+              : type === "RATING"
+                ? 1
+                : undefined;
+        const maxBound =
+          typeof rules.max === "number"
+            ? rules.max
+            : type === "LINEAR_SCALE" && typeof field.scaleMax === "number"
+              ? field.scaleMax
+              : type === "RATING" && typeof field.ratingMax === "number"
+                ? field.ratingMax
+                : undefined;
+        if (typeof minBound === "number" && n < minBound)
           add("MIN", "Value is below minimum.");
-        if (typeof rules.max === "number" && n > rules.max)
+        if (typeof maxBound === "number" && n > maxBound)
           add("MAX", "Value is above maximum.");
       }
     }
@@ -1655,16 +2374,7 @@ export class FormService {
     }
     return result;
   }
-  private verifyAccess(f: CrmForm, userId?: string, token?: string) {
-    if (
-      f.accessMode === "AUTHENTICATED" &&
-      (!userId || !this.access.isActiveMember(f.workspaceId, userId))
-    )
-      throw new AppError(
-        "FORM_ACCESS_DENIED",
-        "Authentication is required for this form.",
-        403,
-      );
+  private verifyAccess(f: CrmForm, _userId?: string, token?: string) {
     if (
       f.accessMode === "RESTRICTED_TOKEN" &&
       (!token ||
@@ -1677,6 +2387,61 @@ export class FormService {
         "Form token is invalid or expired.",
         403,
       );
+  }
+  private extractEmailFromValues(
+    fields: FormField[],
+    values: Record<string, unknown>,
+  ) {
+    for (const field of fields) {
+      if (field.type.toUpperCase() !== "EMAIL") continue;
+      const value = values[field.key];
+      if (typeof value === "string" && value.trim())
+        return value.trim().toLowerCase();
+    }
+    return null;
+  }
+  private submissionEmail(s: FormSubmission, fields: FormField[]) {
+    if (s.respondentEmail) return s.respondentEmail.toLowerCase();
+    return this.extractEmailFromValues(fields, s.values);
+  }
+  private processSubmissionSafely(row: FormSubmission, job: BackgroundJob) {
+    job.attempts += 1;
+    try {
+      this.processSubmission(row.id);
+      if (row.processingStatus === "SUCCEEDED") {
+        job.status = "SUCCEEDED";
+        job.lastError = null;
+      } else {
+        job.status = "FAILED";
+        const firstError = Object.values(row.stepOutcomes).find(
+          (o) => o.status === "FAILED",
+        )?.error;
+        job.lastError = firstError ?? "FORM_CAPTURE_STEP_FAILED";
+      }
+    } catch (error) {
+      row.processingStatus = "FAILED";
+      job.status = "FAILED";
+      job.lastError =
+        error instanceof Error ? error.message : "FORM_CAPTURE_STEP_FAILED";
+    }
+  }
+  enrichSubmission(s: FormSubmission) {
+    const bindings = this.store.state.crmFormEntityBindings
+      .filter(
+        (b) => b.workspaceId === s.workspaceId && b.submissionId === s.id,
+      )
+      .map((b) => ({
+        id: b.id,
+        recipeStepKey: b.recipeStepKey,
+        entityType: b.entityType,
+        entityId: b.entityId,
+        action: b.action,
+        createdAt: b.createdAt,
+      }));
+    return {
+      ...s,
+      bindings,
+    };
   }
   private safeRedirect(url?: string | null) {
     if (!url) return;
@@ -1693,10 +2458,54 @@ export class FormService {
     if (!f) throw new AppError("FORM_NOT_FOUND", "Form was not found.", 404);
     return f;
   }
-  private safeForm(form: CrmForm) {
+  private safeForm(form: CrmForm, includeVersions = false) {
+    const responsesCount = this.store.state.crmFormSubmissions.filter(
+      (x) =>
+        x.workspaceId === form.workspaceId &&
+        x.formId === form.id &&
+        x.submissionState === "SUBMITTED",
+    ).length;
+    const draftVersion = form.currentDraftVersionId
+      ? (this.store.state.crmFormVersions.find(
+          (v) =>
+            v.id === form.currentDraftVersionId &&
+            v.workspaceId === form.workspaceId,
+        ) ?? null)
+      : null;
+    const publishedVersion = form.publishedVersionId
+      ? (this.store.state.crmFormVersions.find(
+          (v) =>
+            v.id === form.publishedVersionId &&
+            v.workspaceId === form.workspaceId,
+        ) ?? null)
+      : null;
+    const activeVersion = draftVersion ?? publishedVersion;
+    const fallbackDate =
+      activeVersion?.publishedAt ?? activeVersion?.createdAt ?? new Date();
     return {
       ...form,
+      branding: form.branding ?? {
+        logoUrl: null,
+        primaryColor: "#4F7A6A",
+        secondaryColor: "#94B3A7",
+      },
+      limitOneResponsePerEmail: Boolean(form.limitOneResponsePerEmail),
+      previewLanguage: form.previewLanguage ?? "en",
+      createdAt: form.createdAt ?? fallbackDate,
+      updatedAt: form.updatedAt ?? fallbackDate,
+      responsesCount,
       restrictedTokenHash: form.restrictedTokenHash ? "[REDACTED]" : null,
+      ...(includeVersions
+        ? {
+            draftVersion: draftVersion ? structuredClone(draftVersion) : null,
+            publishedVersion: publishedVersion
+              ? structuredClone(publishedVersion)
+              : null,
+            activeVersion: activeVersion
+              ? structuredClone(activeVersion)
+              : null,
+          }
+        : {}),
     };
   }
   private version(workspaceId: string, id: string) {

@@ -7,7 +7,9 @@ import {
   sumScaled,
   toScaled,
 } from "../catalog/money";
-import { AppError, badRequest, conflict } from "../errors";
+import { AppError, badRequest, conflict, forbidden } from "../errors";
+import { CrmPipelineService } from "../crm-pipeline-service";
+import { assertPipelineAccess, canAccessPipeline, type PipelineAction } from "../crm-pipeline-access";
 import type { InMemoryStore } from "../store";
 import type { FieldEngine } from "../fields/field-engine";
 import type {
@@ -29,6 +31,7 @@ import type {
 
 type Access = {
   requireScope(actor: ActorContext, key: string): unknown;
+  scopeFor?(actor: ActorContext, key: string): unknown;
   crmRecord(workspaceId: string, type: string, id: string): any;
   isActiveMember(workspaceId: string, userId: string): boolean;
 };
@@ -42,6 +45,7 @@ type LineInput = {
   discountValue?: string | number;
   taxCode?: string | null;
   taxRate?: string | number;
+  taxIncluded?: boolean;
   sortOrder?: number;
 };
 type PartyInput = {
@@ -52,6 +56,13 @@ type PartyInput = {
   bankAccountId?: string | null;
 };
 
+type InvoicePlacement = { pipelineId?: string | null; stageId?: string | null };
+type InvoiceTotals = Pick<Invoice, "subtotal" | "discountTotal" | "taxTotal" | "grandTotal">;
+
+function estimateNumber(estimate: Pick<Estimate, "id" | "number">) {
+  return estimate.number ?? "EST-" + estimate.id.replace(/-/g, "").slice(0, 12).toUpperCase();
+}
+
 export class CommerceService {
   readonly support: CommercialSupport;
   constructor(
@@ -60,6 +71,7 @@ export class CommerceService {
     private readonly requisites: RequisiteService,
     readonly providers: PaymentProviderRegistry,
     private readonly fields?: FieldEngine,
+    private readonly pipelines = new CrmPipelineService(store),
   ) {
     this.support = new CommercialSupport(store, access);
   }
@@ -222,15 +234,8 @@ export class CommerceService {
         "Responsible user is not an active workspace member.",
         404,
       );
-    if (
-      input.dealId &&
-      !this.access.crmRecord(actor.workspaceId, "DEAL", input.dealId)
-    )
-      throw new AppError(
-        "CROSS_WORKSPACE_REFERENCE",
-        "Deal was not found in this workspace.",
-        404,
-      );
+    const deal = input.dealId ? this.documentDeal(actor.workspaceId, input.dealId) : null;
+    const { customerContactId, customerCompanyId } = this.documentCustomer(actor.workspaceId, input, deal);
     if (input.validUntil && !/^\d{4}-\d{2}-\d{2}$/.test(input.validUntil))
       throw badRequest(
         "ESTIMATE_REQUIRED_DATA_MISSING",
@@ -247,11 +252,7 @@ export class CommerceService {
       null,
       input.sellerCompanyId,
     );
-    this.validateCustomer(
-      actor.workspaceId,
-      input.customerContactId,
-      input.customerCompanyId,
-    );
+    this.validateCustomer(actor.workspaceId, customerContactId, customerCompanyId);
     const lines = this.lines(
       actor.workspaceId,
       input.currencyCode,
@@ -275,8 +276,8 @@ export class CommerceService {
       subject: this.support.text(input.subject, "subject"),
       semanticStatus: stage.semanticStatus,
       stageId: stage.id,
-      customerContactId: input.customerContactId ?? null,
-      customerCompanyId: input.customerCompanyId ?? null,
+      customerContactId: customerContactId ?? null,
+      customerCompanyId: customerCompanyId ?? null,
       dealId: input.dealId ?? null,
       sellerCompanyId: seller.companyId,
       currencyCode: input.currencyCode.toUpperCase(),
@@ -289,6 +290,7 @@ export class CommerceService {
       version: 1,
       revisions: [revision],
     };
+    row.number = estimateNumber(row);
     revision.estimateId = row.id;
     const prepared = this.fields?.validateWrite({ actor, entityType: "ESTIMATE", entityId: null, isCreate: true, supplied: input.customFields,
       systemState: { subject: row.subject, currencyCode: row.currencyCode, validUntil: row.validUntil } });
@@ -432,6 +434,7 @@ export class CommerceService {
           "ESTIMATE_STATE_INVALID",
           "Only a draft/active Estimate revision can be sent.",
         );
+      this.assertDocumentParties(e, parties);
       const buyer = this.requisites.createSnapshot(
         actor,
         "BUYER",
@@ -528,105 +531,122 @@ export class CommerceService {
   convertEstimate(
     actor: ActorContext,
     id: string,
-    input: { idempotencyKey: string; dueDate?: string | null },
+    input: InvoicePlacement & { idempotencyKey?: string; dueDate?: string | null; dealId?: string | null },
   ) {
-    const e = this.estimate(actor.workspaceId, id);
-    this.support.requireRecord(actor, "estimate.convert", e.responsibleUserId);
-    this.support.require(actor, "invoice.create");
-    if (!e.acceptedRevisionNumber)
-      throw conflict("ESTIMATE_STATE_INVALID", "Estimate must be accepted.");
-    const operation = `estimate.convert:${e.id}`;
-    const existing = this.idempotent(
-      actor,
-      operation,
-      input.idempotencyKey,
-      input,
-    );
-    if (existing)
-      return this.invoice(actor.workspaceId, String(existing.invoiceId));
-    const r = e.revisions.find(
-      (x) => x.revisionNumber === e.acceptedRevisionNumber,
-    )!;
-    const invoice = this.createInvoiceInternal(actor, {
-      sellerCompanyId: e.sellerCompanyId,
-      customerContactId: e.customerContactId,
-      customerCompanyId: e.customerCompanyId,
-      currencyCode: e.currencyCode,
-      lines: r.lines.map((x) => ({ ...x })),
-      dueDate: input.dueDate ?? null,
-      sourceEstimateId: e.id,
-      sourceEstimateRevisionId: r.id,
-      dealId: e.dealId,
+    return this.store.atomicSync(() => {
+      const e = this.estimate(actor.workspaceId, id);
+      this.support.requireRecord(actor, "estimate.convert", e.responsibleUserId);
+      this.support.require(actor, "invoice.create");
+      const operation = "estimate.convert:" + e.id;
+      const key = input.idempotencyKey;
+      const existing = key ? this.idempotent(actor, operation, key, input) : null;
+      if (existing) return this.invoice(actor.workspaceId, String(existing.invoiceId));
+      if (e.archived) throw conflict("ESTIMATE_STATE_INVALID", "Restore the estimate before converting it.");
+      if (input.dealId && e.dealId && input.dealId !== e.dealId) {
+        throw conflict("INVOICE_ESTIMATE_DEAL_MISMATCH", "The source estimate belongs to a different deal.");
+      }
+      const dealId = e.dealId ?? input.dealId;
+      // An estimate's existing deal association remains valid for historical documents.
+      if (input.dealId) this.documentDeal(actor.workspaceId, input.dealId);
+      const revision = e.revisions.find((item) => item.revisionNumber === e.acceptedRevisionNumber)
+        ?? this.currentRevision(e);
+      const { subtotal, discountTotal, taxTotal, grandTotal } = revision;
+      const invoice = this.createInvoiceInternal(actor, {
+        ...input,
+        sellerCompanyId: e.sellerCompanyId,
+        customerContactId: e.customerContactId,
+        customerCompanyId: e.customerCompanyId,
+        currencyCode: revision.currencyCode,
+        lines: revision.lines,
+        totals: { subtotal, discountTotal, taxTotal, grandTotal },
+        sourceEstimateId: e.id,
+        sourceEstimateRevisionId: revision.id,
+        dealId,
+      });
+      this.setEstimateSemantic(e, "CONVERTED");
+      e.version++;
+      if (key) this.remember(actor, operation, key, input, { invoiceId: invoice.id });
+      const changes = { revisionNumber: revision.revisionNumber, invoiceId: invoice.id };
+      this.support.audit(actor, "ESTIMATE.INVOICE_CREATED", "Estimate", e.id, null, changes);
+      this.support.event(actor, "ESTIMATE_INVOICE_CREATED", "ESTIMATE", e.id, changes, key);
+      return invoice;
     });
-    this.setEstimateSemantic(e, "CONVERTED");
-    this.remember(actor, operation, input.idempotencyKey, input, {
-      invoiceId: invoice.id,
-    });
-    this.support.audit(
-      actor,
-      "ESTIMATE.INVOICE_CREATED",
-      "Estimate",
-      e.id,
-      null,
-      { revisionNumber: r.revisionNumber, invoiceId: invoice.id },
-    );
-    this.support.event(
-      actor,
-      "ESTIMATE_INVOICE_CREATED",
-      "ESTIMATE",
-      e.id,
-      { invoiceId: invoice.id, revisionNumber: r.revisionNumber },
-      input.idempotencyKey,
-    );
-    return invoice;
   }
 
   createInvoice(
     actor: ActorContext,
-    input: {
+    input: InvoicePlacement & {
       sellerCompanyId?: string;
       customerContactId?: string | null;
       customerCompanyId?: string | null;
-      currencyCode: string;
-      lines: LineInput[];
+      currencyCode?: string;
+      lines?: LineInput[];
       dueDate?: string | null;
       responsibleUserId?: string | null;
+      dealId?: string | null;
+      sourceEstimateId?: string | null;
+      idempotencyKey?: string;
     },
   ) {
     this.support.require(actor, "invoice.create");
-    if (
-      input.responsibleUserId &&
-      !this.access.isActiveMember(actor.workspaceId, input.responsibleUserId)
-    )
-      throw new AppError(
-        "CROSS_WORKSPACE_REFERENCE",
-        "Responsible user is not an active workspace member.",
-        404,
-      );
-    const seller = this.requisites.resolveSeller(
-      actor.workspaceId,
-      null,
-      input.sellerCompanyId,
-    );
-    this.validateCustomer(
-      actor.workspaceId,
-      input.customerContactId,
-      input.customerCompanyId,
-    );
-    return this.createInvoiceInternal(actor, {
-      ...input,
-      sellerCompanyId: seller.companyId,
-      lines: this.lines(actor.workspaceId, input.currencyCode, input.lines),
+    if (input.sourceEstimateId) {
+      const { idempotencyKey, dueDate, dealId, pipelineId, stageId } = input;
+      return this.convertEstimate(actor, input.sourceEstimateId, { idempotencyKey, dueDate, dealId, pipelineId, stageId });
+    }
+    return this.store.atomicSync(() => {
+      const operation = "invoice.create:" + actor.user.id;
+      const key = input.idempotencyKey;
+      const existing = key ? this.idempotent(actor, operation, key, input) : null;
+      if (existing) return this.invoice(actor.workspaceId, String(existing.invoiceId));
+      if (input.responsibleUserId && !this.access.isActiveMember(actor.workspaceId, input.responsibleUserId)) {
+        throw new AppError("CROSS_WORKSPACE_REFERENCE", "Responsible user is not an active workspace member.", 404);
+      }
+      const deal = input.dealId ? this.documentDeal(actor.workspaceId, input.dealId) : null;
+      const { customerContactId, customerCompanyId } = this.documentCustomer(actor.workspaceId, input, deal);
+      this.validateCustomer(actor.workspaceId, customerContactId, customerCompanyId);
+      const seller = this.requisites.resolveSeller(actor.workspaceId, null, input.sellerCompanyId);
+      const currencyCode = input.currencyCode ?? deal?.currencyCode ?? "";
+      const invoice = this.createInvoiceInternal(actor, {
+        ...input,
+        customerContactId,
+        customerCompanyId,
+        currencyCode,
+        sellerCompanyId: seller.companyId,
+        lines: this.lines(actor.workspaceId, currencyCode, input.lines ?? []),
+      });
+      if (key) this.remember(actor, operation, key, input, { invoiceId: invoice.id });
+      return invoice;
     });
   }
+
+  private documentCustomer(
+    workspaceId: string,
+    input: { customerCompanyId?: string | null; customerContactId?: string | null },
+    deal: { id: string; companyId?: string | null } | null,
+  ) {
+    if (input.customerCompanyId || input.customerContactId || !deal) return input;
+    if (deal.companyId) return { customerCompanyId: deal.companyId, customerContactId: null };
+    const contact = this.store.state.crmDealContacts
+      .filter((item) => item.workspaceId === workspaceId && item.dealId === deal.id)
+      .sort((a, b) => Number(b.isPrimary) - Number(a.isPrimary) || a.sortOrder - b.sortOrder)[0];
+    return { customerContactId: contact?.contactId, customerCompanyId: null };
+  }
+
+  private documentDeal(workspaceId: string, id: string) {
+    const deal = this.store.state.crmDeals.find((item) => item.id === id && item.workspaceId === workspaceId && !item.isDeleted);
+    if (!deal) throw new AppError("CROSS_WORKSPACE_REFERENCE", "Deal was not found in this workspace.", 404);
+    return deal;
+  }
+
   private createInvoiceInternal(
     actor: ActorContext,
-    input: {
+    input: InvoicePlacement & {
       sellerCompanyId: string;
       customerContactId?: string | null;
       customerCompanyId?: string | null;
       currencyCode: string;
       lines: MoneyLine[];
+      totals?: InvoiceTotals;
       dueDate?: string | null;
       responsibleUserId?: string | null;
       sourceEstimateId?: string | null;
@@ -634,12 +654,19 @@ export class CommerceService {
       dealId?: string | null;
     },
   ) {
-    const totals = this.totals(input.lines);
+    const responsibleUserId = input.responsibleUserId ?? actor.user.id;
+    const { pipeline, stage } = this.pipelines.invoicePlacement(actor.workspaceId, input.pipelineId, input.stageId);
+    assertPipelineAccess(this.store, actor.user.id, actor.workspaceId, pipeline.id, responsibleUserId, "create");
+    this.pipelines.assertInvoiceCreateStage(actor.user, stage);
+    const totals = input.totals ?? this.totals(input.lines);
+    this.validateInvoiceDate(input.dueDate, "dueDate");
     const row: Invoice = {
       id: this.store.id(),
       workspaceId: actor.workspaceId,
       invoiceNumber: null,
       semanticStatus: "DRAFT",
+      pipelineId: pipeline.id,
+      stageId: stage.id,
       sourceEstimateId: input.sourceEstimateId ?? null,
       sourceEstimateRevisionId: input.sourceEstimateRevisionId ?? null,
       dealId: input.dealId ?? null,
@@ -655,7 +682,7 @@ export class CommerceService {
       paidAmount: "0",
       outstandingBalance: totals.grandTotal,
       lines: structuredClone(input.lines),
-      responsibleUserId: input.responsibleUserId ?? actor.user.id,
+      responsibleUserId,
       voidReason: null,
       issuedAt: null,
       voidedAt: null,
@@ -681,17 +708,15 @@ export class CommerceService {
     },
   ) {
     const i = this.invoice(actor.workspaceId, id);
-    this.support.requireRecord(
-      actor,
-      "invoice.update_draft",
-      i.responsibleUserId,
-    );
+    this.requireInvoiceAction(actor, i, "invoice.update_draft", "update");
     if (i.semanticStatus !== "DRAFT")
       throw conflict(
         "INVOICE_IMMUTABLE_AFTER_ISSUE",
         "Only draft invoices can be edited.",
       );
+    this.validateInvoiceDate(input.dueDate, "dueDate");
     if (input.lines) {
+      if (i.sourceEstimateRevisionId) throw conflict("INVOICE_ESTIMATE_LINES_LOCKED", "Lines are fixed to the source estimate revision.");
       i.lines = this.lines(actor.workspaceId, i.currencyCode, input.lines);
       Object.assign(i, this.totals(i.lines));
       i.outstandingBalance = i.grandTotal;
@@ -720,24 +745,100 @@ export class CommerceService {
     });
     return i;
   }
+  moveInvoiceStage(actor: ActorContext, id: string, input: { stageId: string; pipelineId?: string; expectedVersion?: number }) {
+    return this.store.atomicSync(() => {
+      const invoice = this.invoice(actor.workspaceId, id);
+      this.requireInvoiceAction(actor, invoice, "invoice.transition", "transition");
+      if (input.expectedVersion !== undefined && input.expectedVersion !== invoice.version) {
+        throw conflict("CRM_VERSION_CONFLICT", "The invoice changed. Reload it and try again.");
+      }
+      this.pipelines.moveInvoiceStage(actor.user, invoice, input.stageId, input.pipelineId);
+      return this.invoiceView(invoice, new Date());
+    });
+  }
+
+  private requireInvoiceAction(actor: ActorContext, invoice: Invoice, permission: string, action: PipelineAction) {
+    this.support.requireRecord(actor, permission, invoice.responsibleUserId);
+    this.pipelines.ensureInvoicePlacement(invoice);
+    assertPipelineAccess(this.store, actor.user.id, actor.workspaceId, invoice.pipelineId, invoice.responsibleUserId, action);
+    if (!this.pipelines.canViewInvoiceStage(actor.user, invoice)) throw forbidden("Invoice stage access is required.");
+  }
+
   getInvoice(actor: ActorContext, id: string, now = new Date()) {
-    const i = this.invoice(actor.workspaceId, id);
-    this.support.requireRecord(actor, "invoice.read", i.responsibleUserId);
-    return { ...i, isOverdue: this.isOverdue(i, now) };
+    const invoice = this.invoice(actor.workspaceId, id);
+    this.requireInvoiceAction(actor, invoice, "invoice.read", "read");
+    return this.invoiceView(invoice, now);
   }
+
   listInvoices(actor: ActorContext, now = new Date()) {
+    this.support.require(actor, "invoice.read");
+    this.pipelines.ensureInvoicePipeline(actor.workspaceId);
     return this.store.state.invoices
-      .filter(
-        (x) =>
-          x.workspaceId === actor.workspaceId &&
-          this.support.canReadRecord(
-            actor,
-            "invoice.read",
-            x.responsibleUserId,
-          ),
-      )
-      .map((i) => ({ ...i, isOverdue: this.isOverdue(i, now) }));
+      .filter((invoice) => invoice.workspaceId === actor.workspaceId && this.canReadInvoice(actor, invoice))
+      .map((invoice) => this.invoiceView(invoice, now));
   }
+
+  canAccessInvoiceRecord(actor: ActorContext, id: string, action: "read" | "update") {
+    const invoice = this.findInvoice(actor.workspaceId, id);
+    const permission = action === "read" ? "invoice.read" : "invoice.update_draft";
+    return !!invoice && !!this.access.scopeFor?.(actor, permission) &&
+      (action === "read" || invoice.semanticStatus === "DRAFT") &&
+      this.canAccessInvoice(actor, invoice, permission, action);
+  }
+
+  private canReadInvoice(actor: ActorContext, invoice: Invoice) {
+    return this.canAccessInvoice(actor, invoice, "invoice.read", "read");
+  }
+
+  private canAccessInvoice(actor: ActorContext, invoice: Invoice, permission: string, action: PipelineAction) {
+    this.pipelines.ensureInvoicePlacement(invoice);
+    return this.support.canReadRecord(actor, permission, invoice.responsibleUserId) &&
+      canAccessPipeline(this.store, actor.user.id, actor.workspaceId, invoice.pipelineId, invoice.responsibleUserId, action) &&
+      this.pipelines.canViewInvoiceStage(actor.user, invoice);
+  }
+
+  private invoiceView(invoice: Invoice, now: Date) {
+    const { workspaceId } = invoice;
+    const deal = this.store.state.crmDeals.find((item) => item.workspaceId === workspaceId && item.id === invoice.dealId && !item.isDeleted);
+    const estimate = this.store.state.estimates.find((item) => item.workspaceId === workspaceId && item.id === invoice.sourceEstimateId);
+    const stage = this.store.state.crmStages.find((item) => item.workspaceId === workspaceId && item.id === invoice.stageId && item.isActive);
+    const snapshotOf = (id?: string | null) => {
+      const snapshot = this.store.state.commercialSnapshots.find((item) => item.workspaceId === workspaceId && item.id === id);
+      return snapshot ? { legalName: snapshot.legalName, address: snapshot.address, taxId: snapshot.legalValues.taxId ?? null } : null;
+    };
+    const buyerSnapshot = snapshotOf(invoice.buyerSnapshotId);
+    const sellerSnapshot = snapshotOf(invoice.sellerSnapshotId);
+    const companyName = (id?: string | null) => this.store.state.crmCompanies.find((item) => item.workspaceId === workspaceId && item.id === id)?.name;
+    const contactName = this.store.state.crmContacts.find((item) => item.workspaceId === workspaceId && item.id === invoice.customerContactId)?.displayName;
+    return {
+      ...invoice,
+      outstandingBalance: ["VOID", "CANCELLED"].includes(invoice.semanticStatus) ? "0" : invoice.outstandingBalance,
+      dealId: invoice.dealId ?? null,
+      deal: deal ? { id: deal.id, title: deal.title } : null,
+      sourceEstimateId: invoice.sourceEstimateId ?? null,
+      estimateNumber: estimate ? estimateNumber(estimate) : null,
+      stage: stage ?? null,
+      isOverdue: this.isOverdue(invoice, now),
+      customerName: buyerSnapshot?.legalName ?? companyName(invoice.customerCompanyId) ?? contactName ?? null,
+      sellerName: sellerSnapshot?.legalName ?? companyName(invoice.sellerCompanyId) ?? null,
+      buyerSnapshot,
+      sellerSnapshot,
+    };
+  }
+
+  listInvoicePayments(actor: ActorContext, id: string) {
+    const invoice = this.invoice(actor.workspaceId, id);
+    this.requireInvoiceAction(actor, invoice, "invoice.read", "read");
+    this.support.requireRecord(actor, "invoice.read_payments", invoice.responsibleUserId);
+    return this.store.state.paymentAllocations
+      .filter((allocation) => allocation.workspaceId === actor.workspaceId && allocation.invoiceId === id)
+      .map((allocation) => ({
+        id: allocation.id, allocation,
+        payment: this.paymentView(this.payment(actor.workspaceId, allocation.paymentId)),
+        status: allocation.status, amount: allocation.amount,
+      }));
+  }
+
   listInvoiceSequences(actor: ActorContext) {
     this.support.require(actor, "seller_company.manage");
     return this.store.state.invoiceSequences
@@ -846,7 +947,7 @@ export class CommerceService {
   ) {
     return this.store.atomicSync(() => {
       const i = this.invoice(actor.workspaceId, id);
-      this.support.requireRecord(actor, "invoice.issue", i.responsibleUserId);
+      this.requireInvoiceAction(actor, i, "invoice.issue", "update");
       if (i.semanticStatus !== "DRAFT")
         throw conflict("INVOICE_ALREADY_ISSUED", "Invoice is already issued.");
       if (i.lines.length === 0)
@@ -854,6 +955,7 @@ export class CommerceService {
           "INVOICE_REQUIRED_DATA_MISSING",
           "Invoice requires lines.",
         );
+      this.assertDocumentParties(i, parties);
       const buyer = this.requisites.createSnapshot(
         actor,
         "BUYER",
@@ -876,6 +978,7 @@ export class CommerceService {
       i.buyerSnapshotId = buyer.id;
       i.sellerSnapshotId = seller.id;
       i.invoiceNumber = number;
+      this.validateInvoiceDate(parties.issueDate, "issueDate");
       i.issueDate = parties.issueDate ?? new Date().toISOString().slice(0, 10);
       if (i.dueDate && i.dueDate < i.issueDate)
         throw badRequest(
@@ -885,6 +988,7 @@ export class CommerceService {
       i.semanticStatus = "ISSUED";
       i.issuedAt = new Date();
       i.version++;
+      this.pipelines.syncInvoiceFinancialStage(i, actor.user.id);
       this.support.audit(actor, "INVOICE.ISSUED", "Invoice", i.id, null, {
         invoiceNumber: number,
         total: i.grandTotal,
@@ -898,7 +1002,7 @@ export class CommerceService {
   }
   voidInvoice(actor: ActorContext, id: string, reason: string) {
     const i = this.invoice(actor.workspaceId, id);
-    this.support.requireRecord(actor, "invoice.void", i.responsibleUserId);
+    this.requireInvoiceAction(actor, i, "invoice.void", "update");
     if (toScaled(i.paidAmount)! > 0n)
       throw conflict(
         "INVOICE_HAS_SETTLED_PAYMENT",
@@ -909,9 +1013,12 @@ export class CommerceService {
         "INVOICE_CANNOT_VOID",
         "Invoice cannot be voided in this state.",
       );
-    i.semanticStatus = "VOID";
     i.voidReason = this.support.text(reason, "reason");
+    i.semanticStatus = "VOID";
     i.voidedAt = new Date();
+    i.outstandingBalance = "0";
+    i.version++;
+    this.pipelines.syncInvoiceFinancialStage(i, actor.user.id);
     this.support.audit(actor, "INVOICE.VOIDED", "Invoice", i.id, null, {
       reason: i.voidReason,
     });
@@ -920,7 +1027,7 @@ export class CommerceService {
   }
   cancelInvoice(actor: ActorContext, id: string, reason: string) {
     const i = this.invoice(actor.workspaceId, id);
-    this.support.requireRecord(actor, "invoice.cancel", i.responsibleUserId);
+    this.requireInvoiceAction(actor, i, "invoice.cancel", "update");
     if (toScaled(i.paidAmount)! > 0n)
       throw conflict(
         "INVOICE_HAS_SETTLED_PAYMENT",
@@ -931,8 +1038,11 @@ export class CommerceService {
         "INVOICE_STATE_INVALID",
         "Invoice cannot be cancelled in this state.",
       );
-    i.semanticStatus = "CANCELLED";
     i.voidReason = this.support.text(reason, "reason");
+    i.semanticStatus = "CANCELLED";
+    i.outstandingBalance = "0";
+    i.version++;
+    this.pipelines.syncInvoiceFinancialStage(i, actor.user.id);
     this.support.audit(actor, "INVOICE.CANCELLED", "Invoice", i.id, null, {
       reason: i.voidReason,
     });
@@ -941,7 +1051,7 @@ export class CommerceService {
   }
   archiveInvoice(actor: ActorContext, id: string) {
     const i = this.invoice(actor.workspaceId, id);
-    this.support.requireRecord(actor, "invoice.archive", i.responsibleUserId);
+    this.requireInvoiceAction(actor, i, "invoice.archive", "delete");
     i.archived = true;
     this.support.audit(actor, "INVOICE.ARCHIVED", "Invoice", i.id);
     this.support.event(actor, "INVOICE_ARCHIVED", "INVOICE", i.id);
@@ -964,23 +1074,35 @@ export class CommerceService {
       amount: string | number;
       currencyCode: string;
       externalReference?: string | null;
+      invoiceId?: string;
+      idempotencyKey?: string;
       allocations?: Array<{ invoiceId: string; amount: string | number }>;
     },
   ) {
     this.support.require(actor, "payment.record");
     return this.store.atomicSync(() => {
-      this.validateCustomer(
-        actor.workspaceId,
-        input.customerContactId,
-        input.customerCompanyId,
-      );
+      const operation = "payment.manual:" + actor.user.id;
+      const key = input.idempotencyKey;
+      const previous = key ? this.idempotent(actor, operation, key, input) : null;
+      if (previous) return this.paymentView(this.payment(actor.workspaceId, String(previous.paymentId)));
+      if (input.invoiceId && input.allocations?.length) {
+        throw badRequest("VALIDATION_ERROR", "Send invoiceId or allocations.");
+      }
+      const invoice = input.invoiceId ? this.invoice(actor.workspaceId, input.invoiceId) : null;
+      const customerContactId = invoice ? invoice.customerContactId : input.customerContactId;
+      const customerCompanyId = invoice ? invoice.customerCompanyId : input.customerCompanyId;
+      this.validateCustomer(actor.workspaceId, customerContactId, customerCompanyId);
       const amount = this.money(input.amount, "amount", true);
+      const currencyCode = typeof input.currencyCode === "string" ? input.currencyCode.toUpperCase() : "";
+      if (!isValidCurrency(currencyCode) || !fitsCurrency(toScaled(amount)!, currencyCode)) {
+        throw badRequest("PAYMENT_AMOUNT_INVALID", "Use a valid currency and its supported precision.");
+      }
       const p: Payment = {
         id: this.store.id(),
         workspaceId: actor.workspaceId,
-        customerContactId: input.customerContactId ?? null,
-        customerCompanyId: input.customerCompanyId ?? null,
-        currencyCode: input.currencyCode.toUpperCase(),
+        customerContactId: customerContactId ?? null,
+        customerCompanyId: customerCompanyId ?? null,
+        currencyCode,
         amount,
         settlementStatus: "SUCCEEDED",
         methodType: "MANUAL",
@@ -991,8 +1113,9 @@ export class CommerceService {
         responsibleUserId: actor.user.id,
       };
       this.store.state.payments.push(p);
-      for (const a of input.allocations ?? [])
-        this.allocateInternal(actor, p, a.invoiceId, a.amount, "payment.record");
+      const allocations = invoice ? [{ invoiceId: invoice.id, amount }] : input.allocations ?? [];
+      for (const a of allocations) this.allocateInternal(actor, p, a.invoiceId, a.amount, "payment.record");
+      if (key) this.remember(actor, operation, key, input, { paymentId: p.id });
       this.support.audit(actor, "PAYMENT.RECORDED", "Payment", p.id, null, {
         amount,
         currencyCode: p.currencyCode,
@@ -1026,7 +1149,7 @@ export class CommerceService {
     if (p.settlementStatus !== "SUCCEEDED")
       throw conflict("PAYMENT_NOT_SETTLED", "Payment is not settled.");
     const i = this.invoice(actor.workspaceId, invoiceId);
-    this.support.requireRecord(actor, permission, i.responsibleUserId);
+    this.requireInvoiceAction(actor, i, permission, "update");
     if (!["ISSUED", "PARTIALLY_PAID"].includes(i.semanticStatus))
       throw conflict(
         "INVOICE_STATE_INVALID",
@@ -1046,7 +1169,10 @@ export class CommerceService {
         "Payment and invoice customers differ.",
       );
     const amount = this.money(amountRaw, "amount", true);
-    if (toScaled(amount)! > this.unappliedScaled(p))
+    if (!fitsCurrency(toScaled(amount)!, p.currencyCode)) {
+      throw badRequest("PAYMENT_AMOUNT_INVALID", "Allocation exceeds currency precision.");
+    }
+    if (toScaled(amount)! > this.refundableScaled(p))
       throw conflict(
         "PAYMENT_INSUFFICIENT_UNAPPLIED_AMOUNT",
         "Allocation exceeds unapplied payment amount.",
@@ -1068,7 +1194,7 @@ export class CommerceService {
       reversalReason: null,
     };
     this.store.state.paymentAllocations.push(row);
-    this.recomputeInvoice(i);
+    this.recomputeInvoice(i, actor.user.id);
     this.support.audit(
       actor,
       "PAYMENT.ALLOCATED",
@@ -1097,12 +1223,13 @@ export class CommerceService {
     allocationId: string,
     reason: string,
   ) {
-    const p = this.payment(actor.workspaceId, paymentId);
-    this.support.requireRecord(
-      actor,
-      "payment.reverse_allocation",
-      p.responsibleUserId,
+    return this.store.atomicSync(() =>
+      this.reverseAllocationInternal(actor, this.payment(actor.workspaceId, paymentId), allocationId, reason),
     );
+  }
+
+  private reverseAllocationInternal(actor: ActorContext, p: Payment, allocationId: string, reason: string, partialAmount?: bigint) {
+    this.support.requireRecord(actor, "payment.reverse_allocation", p.responsibleUserId);
     const a = this.store.state.paymentAllocations.find(
       (x) =>
         x.id === allocationId &&
@@ -1120,20 +1247,31 @@ export class CommerceService {
         "ALLOCATION_CANNOT_REVERSE",
         "Allocation is already reversed.",
       );
+    const invoice = this.invoice(actor.workspaceId, a.invoiceId);
+    this.requireInvoiceAction(actor, invoice, "payment.reverse_allocation", "update");
+    const original = toScaled(a.amount)!;
+    const reversedAmount = partialAmount ?? original;
+    if (reversedAmount > original) throw conflict("REFUND_EXCEEDS_AVAILABLE", "Refund exceeds the selected allocation.");
+    a.reversalReason = this.support.text(reason, "reason");
     a.status = "REVERSED";
     a.reversedAt = new Date();
-    a.reversalReason = this.support.text(reason, "reason");
-    this.recomputeInvoice(this.invoice(actor.workspaceId, a.invoiceId));
+    if (reversedAmount < original) {
+      this.store.state.paymentAllocations.push({
+        ...a, id: this.store.id(), amount: fromScaled(original - reversedAmount),
+        status: "ACTIVE", createdByUserId: actor.user.id, reversedAt: null, reversalReason: null,
+      });
+    }
+    this.recomputeInvoice(invoice, actor.user.id);
     this.support.audit(
       actor,
       "PAYMENT.ALLOCATION_REVERSED",
       "PaymentAllocation",
       a.id,
       null,
-      { reason: a.reversalReason },
+      { reason: a.reversalReason, reversedAmount: fromScaled(reversedAmount) },
     );
     this.support.event(actor, "PAYMENT_ALLOCATION_REVERSED", "PAYMENT", p.id, {
-      allocationId,
+      allocationId, reversedAmount: fromScaled(reversedAmount),
     });
     return a;
   }
@@ -1153,6 +1291,7 @@ export class CommerceService {
       allocatedAmount: fromScaled(allocated),
       refundedAmount: fromScaled(refunded),
       unappliedAmount: fromScaled(toScaled(p.amount)! - allocated - refunded),
+      refundableAmount: fromScaled(this.refundableScaled(p)),
     };
   }
   getPayment(actor: ActorContext, id: string) {
@@ -1185,7 +1324,25 @@ export class CommerceService {
             x.responsibleUserId,
           ),
       )
-      .map((x) => this.paymentView(x));
+      .map((payment) => ({
+        ...this.paymentView(payment),
+        invoiceLinks: this.access.scopeFor?.(actor, "invoice.read") ? this.paymentInvoiceLinks(actor, payment) : [],
+      }));
+  }
+
+  private paymentInvoiceLinks(actor: ActorContext, payment: Payment) {
+    return this.store.state.paymentAllocations
+      .filter((allocation) => allocation.workspaceId === actor.workspaceId && allocation.paymentId === payment.id)
+      .flatMap((allocation) => {
+        const invoice = this.store.state.invoices.find((item) => item.workspaceId === actor.workspaceId && item.id === allocation.invoiceId);
+        if (!invoice || !this.canReadInvoice(actor, invoice)) return [];
+        const deal = this.store.state.crmDeals.find((item) => item.workspaceId === actor.workspaceId && item.id === invoice.dealId && !item.isDeleted);
+        return [{
+          allocationId: allocation.id, amount: allocation.amount, status: allocation.status,
+          id: invoice.id, invoiceNumber: invoice.invoiceNumber ?? null,
+          deal: deal ? { id: deal.id, title: deal.title } : null,
+        }];
+      });
   }
 
   async createProviderAttempt(
@@ -1432,6 +1589,7 @@ export class CommerceService {
           p.receivedAt = new Date();
           for (const invoiceId of attempt.invoiceIds ?? []) {
             const invoice = this.invoice(attempt.workspaceId, invoiceId);
+            if (!["ISSUED", "PARTIALLY_PAID"].includes(invoice.semanticStatus)) continue;
             const amount = invoice.outstandingBalance;
             if (toScaled(amount)! <= 0n) continue;
             if (toScaled(amount)! > this.unappliedScaled(p)) break;
@@ -1492,6 +1650,7 @@ export class CommerceService {
       currencyCode: string;
       idempotencyKey: string;
       reason?: string;
+      allocationId?: string;
     },
   ) {
     this.support.require(actor, "payment.refund");
@@ -1515,6 +1674,13 @@ export class CommerceService {
       if (old)
         return this.store.state.refunds.find((x) => x.id === old.refundId)!;
       const amount = this.money(input.amount, "amount", true);
+      if (!fitsCurrency(toScaled(amount)!, p.currencyCode)) {
+        throw badRequest("PAYMENT_AMOUNT_INVALID", "Refund exceeds currency precision.");
+      }
+      if (input.allocationId) {
+        if (p.methodType !== "MANUAL") throw conflict("REFUND_REQUIRES_ALLOCATION_ADJUSTMENT", "Reverse the invoice allocation before requesting a provider refund.");
+        this.reverseAllocationInternal(actor, p, input.allocationId, input.reason ?? "Manual payment refund", toScaled(amount)!);
+      }
       if (toScaled(amount)! > this.refundableScaled(p))
         throw conflict(
           this.activeAllocated(p) > 0n
@@ -1947,7 +2113,7 @@ export class CommerceService {
           quantity,
           unitPrice,
           { type: dt === "FIXED" ? "AMOUNT" : dt, value: discount },
-          { taxable: tax > 0n, rate: tax, included: false },
+          { taxable: tax > 0n, rate: tax, included: x.taxIncluded === true },
           currency,
         );
       } catch {
@@ -1967,6 +2133,7 @@ export class CommerceService {
         discountValue: fromScaled(discount),
         taxCode: x.taxCode ?? null,
         taxRate: fromScaled(tax),
+        ...(x.taxIncluded === true ? { taxIncluded: true } : {}),
         netAmount: fromScaled(amounts.subtotal),
         discountAmount: fromScaled(amounts.discountAmount),
         taxAmount: fromScaled(amounts.taxAmount),
@@ -2059,10 +2226,12 @@ export class CommerceService {
     estimate.semanticStatus = status;
     estimate.stageId = stage.id;
   }
+  findInvoice(workspaceId: string, id: string) {
+    return this.store.state.invoices.find((row) => row.id === id && row.workspaceId === workspaceId);
+  }
+
   private invoice(workspaceId: string, id: string) {
-    const i = this.store.state.invoices.find(
-      (x) => x.id === id && x.workspaceId === workspaceId,
-    );
+    const i = this.findInvoice(workspaceId, id);
     if (!i)
       throw new AppError("INVOICE_NOT_FOUND", "Invoice was not found.", 404);
     return i;
@@ -2226,6 +2395,26 @@ export class CommerceService {
     }
     return s;
   }
+  private validateInvoiceDate(value: string | null | undefined, field: string) {
+    if (value == null) return;
+    const date = typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value) ? new Date(value) : null;
+    if (!date || Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== value) {
+      throw badRequest("INVOICE_REQUIRED_DATA_MISSING", field + " must be a valid date.");
+    }
+  }
+
+  private assertDocumentParties(
+    document: Pick<Invoice, "customerCompanyId" | "customerContactId" | "sellerCompanyId">,
+    parties: { buyer: PartyInput; seller: PartyInput },
+  ) {
+    const buyer = parties?.buyer;
+    const seller = parties?.seller;
+    const linkedBuyer = buyer?.ownerType === "COMPANY" ? document.customerCompanyId : document.customerContactId;
+    if (!buyer || !seller || buyer.ownerId !== linkedBuyer || seller.ownerType !== "COMPANY" || seller.ownerId !== document.sellerCompanyId) {
+      throw badRequest("COMMERCIAL_PARTY_MISMATCH", "Buyer and seller legal details must match the document parties.");
+    }
+  }
+
   private validateCustomer(
     workspaceId: string,
     contactId?: string | null,
@@ -2261,7 +2450,7 @@ export class CommerceService {
         404,
       );
   }
-  private recomputeInvoice(i: Invoice) {
+  private recomputeInvoice(i: Invoice, actorUserId?: string) {
     const previous = i.semanticStatus;
     const paid = sumScaled(
       this.store.state.paymentAllocations
@@ -2275,10 +2464,18 @@ export class CommerceService {
     );
     const total = toScaled(i.grandTotal)!;
     i.paidAmount = fromScaled(paid);
+    if (["VOID", "CANCELLED"].includes(i.semanticStatus)) {
+      i.outstandingBalance = "0";
+      return;
+    }
     i.outstandingBalance = fromScaled(total > paid ? total - paid : 0n);
-    if (!["VOID", "CANCELLED"].includes(i.semanticStatus))
-      i.semanticStatus =
-        paid === 0n ? "ISSUED" : paid < total ? "PARTIALLY_PAID" : "PAID";
+    if (i.semanticStatus !== "DRAFT") {
+      i.semanticStatus = paid >= total ? "PAID" : paid > 0n ? "PARTIALLY_PAID" : "ISSUED";
+      if (i.semanticStatus !== previous || i.semanticStatus === "PARTIALLY_PAID" || i.semanticStatus === "PAID") {
+        this.pipelines.syncInvoiceFinancialStage(i, actorUserId, i.semanticStatus === "ISSUED");
+      }
+    }
+    i.version++;
     if (
       i.semanticStatus !== previous &&
       (i.semanticStatus === "PARTIALLY_PAID" || i.semanticStatus === "PAID")

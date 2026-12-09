@@ -2045,6 +2045,39 @@ describe('Cross-cutting behaviour', () => {
     expectError(await api('POST', '/api/v1/commercial-jobs/[id]/retry', { ...authenticated, params: { id: MISSING_ID } }), 404, 'COMMERCIAL_JOB_NOT_FOUND');
   });
 
+  it('persists invoice stage changes and filters the invoice list by its deal and pipeline', async () => {
+    const authenticated = { token: ws.owner.token, workspaceId: ws.owner.workspaceId };
+    expectOk(await api('POST', '/api/v1/seller-companies', {
+      ...authenticated, body: { companyId: ctx.company.id, isWorkspaceDefault: true },
+    }));
+    const pipelines = await api('GET', '/api/v1/crm/pipelines', {
+      ...authenticated, query: { entityType: 'INVOICE', includeStages: 'true' },
+    });
+    expectOk(pipelines);
+    const pipeline = pipelines.data.find((row: { isDefault: boolean }) => row.isDefault);
+    const paid = pipeline.stages.find((stage: { semanticType: string }) => stage.semanticType === 'SUCCESS');
+    const created = await api('POST', '/api/v1/invoices', {
+      ...authenticated, body: {
+        dealId: ctx.deal.id, customerCompanyId: ctx.company.id, currencyCode: 'USD',
+        lines: [{ description: 'Pipeline route test', quantity: '1', unitPrice: '25' }],
+      },
+    });
+    expectOk(created);
+    expect(created.data).toMatchObject({ pipelineId: pipeline.id, stageId: pipeline.stages[0].id });
+    const moved = await api('PATCH', '/api/v1/invoices/[id]/stage', {
+      ...authenticated, params: { id: created.data.id }, body: { stageId: paid.id, expectedVersion: created.data.version },
+    });
+    expectOk(moved);
+    expect(moved.data).toMatchObject({ semanticStatus: 'DRAFT', stageId: paid.id, paidAmount: '0' });
+    const listed = await api('GET', '/api/v1/invoices', {
+      ...authenticated, query: { dealId: ctx.deal.id, pipelineId: pipeline.id, stageId: paid.id, status: 'DRAFT', q: ctx.company.name },
+    });
+    expectOk(listed);
+    expect(listed.data).toEqual([expect.objectContaining({
+      id: created.data.id, deal: { id: ctx.deal.id, title: ctx.deal.title }, stage: expect.objectContaining({ id: paid.id }),
+    })]);
+  });
+
   it('exercises the data integration, intelligence, and analytics route surfaces', async () => {
     const authenticated = { token: ws.owner.token, workspaceId: ws.owner.workspaceId };
     const catchAll = (path: string[]) => ({ path } as any);

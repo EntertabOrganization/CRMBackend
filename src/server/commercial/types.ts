@@ -33,7 +33,7 @@ export type CommercialSnapshot = {
 
 export type MoneyLine = {
   id: string; productId?: string|null; description: string; quantity: string; unitCode?: string|null; unitPrice: string;
-  discountType: 'NONE'|'PERCENT'|'FIXED'; discountValue: string; taxCode?: string|null; taxRate: string;
+  discountType: 'NONE'|'PERCENT'|'FIXED'; discountValue: string; taxCode?: string|null; taxRate: string; taxIncluded?: boolean;
   netAmount: string; discountAmount: string; taxAmount: string; totalAmount: string; sortOrder: number;
 };
 export type EstimateStatus = 'DRAFT'|'ACTIVE'|'ACCEPTED'|'DECLINED'|'EXPIRED'|'CONVERTED';
@@ -52,6 +52,7 @@ export type Estimate = {
 export type InvoiceStatus = 'DRAFT'|'ISSUED'|'PARTIALLY_PAID'|'PAID'|'VOID'|'CANCELLED';
 export type Invoice = {
   id: string; workspaceId: string; invoiceNumber?: string|null; semanticStatus: InvoiceStatus; sourceEstimateId?: string|null;
+  pipelineId?: string|null; stageId?: string|null;
   sourceEstimateRevisionId?: string|null; dealId?: string|null; customerContactId?: string|null; customerCompanyId?: string|null;
   sellerCompanyId: string; buyerSnapshotId?: string|null; sellerSnapshotId?: string|null; currencyCode: string; issueDate?: string|null;
   dueDate?: string|null; subtotal: string; discountTotal: string; taxTotal: string; grandTotal: string; paidAmount: string;
@@ -73,11 +74,21 @@ export type RecurringOccurrence = { id:string; workspaceId:string; ruleId:string
 
 export type FormMode = 'SUBMISSION_ONLY'|'CRM_CAPTURE';
 export type FormAccessMode = 'PUBLIC'|'AUTHENTICATED'|'RESTRICTED_TOKEN';
-export type FormField = { key:string; label:string; type:string; page:number; order:number; required:boolean; multiple?:boolean; hidden?:boolean; validation?:Record<string,unknown>; agreement?:{id:string;version:string}; mapping?:{entityType:string;field:string} };
+export type FormFieldOption = { id?:string; label:string; value:string };
+export type FormField = {
+  id?:string; key:string; label:string; type:string; page:number; order:number; required:boolean;
+  sectionId?:string; helpText?:string; placeholder?:string;
+  options?:FormFieldOption[]; allowOther?:boolean; defaultValue?:unknown;
+  scaleMin?:number; scaleMax?:number; scaleMinLabel?:string; scaleMaxLabel?:string; ratingMax?:number; content?:string;
+  multiple?:boolean; hidden?:boolean; validation?:Record<string,unknown>; agreement?:{id:string;version:string}; mapping?:{entityType:string;field:string};
+};
+export type FormSection = { id:string; title:string; description?:string };
+export type FormPage = { id:string; title:string; description?:string; sections:FormSection[] };
+export type FormBranding = { logoUrl?:string|null; primaryColor?:string; secondaryColor?:string };
 export type CaptureStep = { key:string; entityType:'LEAD'|'CONTACT'|'COMPANY'|'DEAL'|'ESTIMATE'; duplicateStrategy:'ALWAYS_CREATE_NEW'|'MATCH_OR_CREATE'|'USE_EXISTING'|'UPDATE_MATCHED'; mappings:Record<string,string>; assignment?:Record<string,unknown>; config?:Record<string,unknown>; pipelineId?:string; stageId?:string; failOnce?:boolean };
-export type FormVersion = { id:string; workspaceId:string; formId:string; versionNumber:number; status:'DRAFT'|'PUBLISHED'|'SUPERSEDED'; fields:FormField[]; rules:Array<Record<string,unknown>>; captureRecipe:CaptureStep[]; createdAt:Date; publishedAt?:Date|null };
-export type CrmForm = { id:string; workspaceId:string; name:string; publicKey:string; mode:FormMode; accessMode:FormAccessMode; status:'DRAFT'|'PUBLISHED'|'UNPUBLISHED'|'ARCHIVED'; currentDraftVersionId?:string|null; publishedVersionId?:string|null; successAction:'MESSAGE'|'REDIRECT'; successMessage?:string|null; redirectUrl?:string|null; restrictedTokenHash?:string|null; restrictedTokenExpiresAt?:Date|null; spamPolicy?:{adapterKey:string;config:Record<string,unknown>}|null; responsibleUserId?:string|null };
-export type FormSubmission = { id:string; workspaceId:string; formId:string; formVersionId:string; submissionState:'DRAFT'|'SUBMITTED'; processingStatus:'NOT_REQUIRED'|'PENDING'|'PROCESSING'|'SUCCEEDED'|'PARTIALLY_FAILED'|'FAILED'; values:Record<string,unknown>; consentEvidence:Array<Record<string,unknown>>; attribution?:Record<string,string>; fileIds:string[]; idempotencyKey?:string|null; requestHash?:string|null; submittedAt?:Date|null; resumeTokenHash?:string|null; resumeExpiresAt?:Date|null; stepOutcomes:Record<string,{status:string;error?:string}> };
+export type FormVersion = { id:string; workspaceId:string; formId:string; versionNumber:number; status:'DRAFT'|'PUBLISHED'|'SUPERSEDED'; fields:FormField[]; pages?:FormPage[]; rules:Array<Record<string,unknown>>; captureRecipe:CaptureStep[]; createdAt:Date; publishedAt?:Date|null };
+export type CrmForm = { id:string; workspaceId:string; name:string; description?:string|null; publicKey:string; mode:FormMode; accessMode:FormAccessMode; status:'DRAFT'|'PUBLISHED'|'UNPUBLISHED'|'ARCHIVED'; currentDraftVersionId?:string|null; publishedVersionId?:string|null; successAction:'MESSAGE'|'REDIRECT'; successMessage?:string|null; redirectUrl?:string|null; branding?:FormBranding; limitOneResponsePerEmail?:boolean; previewLanguage?:'en'|'ar'; restrictedTokenHash?:string|null; restrictedTokenExpiresAt?:Date|null; spamPolicy?:{adapterKey:string;config:Record<string,unknown>}|null; responsibleUserId?:string|null; createdAt?:Date; updatedAt?:Date };
+export type FormSubmission = { id:string; workspaceId:string; formId:string; formVersionId:string; submissionState:'DRAFT'|'SUBMITTED'; processingStatus:'NOT_REQUIRED'|'PENDING'|'PROCESSING'|'SUCCEEDED'|'PARTIALLY_FAILED'|'FAILED'; respondentEmail?:string|null; values:Record<string,unknown>; consentEvidence:Array<Record<string,unknown>>; attribution?:Record<string,string>; fileIds:string[]; idempotencyKey?:string|null; requestHash?:string|null; submittedAt?:Date|null; resumeTokenHash?:string|null; resumeExpiresAt?:Date|null; stepOutcomes:Record<string,{status:string;error?:string}> };
 export type FormEntityBinding = { id:string; workspaceId:string; submissionId:string; recipeStepKey:string; entityType:string; entityId:string; action:'CREATED'|'MATCHED'|'UPDATED'|'MERGED'; createdAt:Date };
 export type FormUpload = { id:string; workspaceId:string; formId:string; fieldKey?:string|null; status:'UPLOADING'|'QUARANTINED'|'CLEAN'|'INFECTED'|'FAILED'; mimeType:string; size:number; ownerTokenHash:string; expiresAt:Date; storageReference?:string|null };
 

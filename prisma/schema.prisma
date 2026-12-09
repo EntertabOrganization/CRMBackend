@@ -2720,6 +2720,7 @@ enum PartnerStatus {
 enum CrmPipelineEntityType {
   LEAD
   DEAL
+  INVOICE
 }
 
 enum CrmRecordEntityType {
@@ -3529,7 +3530,7 @@ model CrmStageHistory {
   fromStageId    String?               @map("from_stage_id") @db.Uuid
   toPipelineId   String                @map("to_pipeline_id") @db.Uuid
   toStageId      String                @map("to_stage_id") @db.Uuid
-  movedByUserId  String                @map("moved_by_user_id") @db.Uuid
+  movedByUserId  String?               @map("moved_by_user_id") @db.Uuid
   movedAt        DateTime              @default(now()) @map("moved_at")
   correlationId  String?               @map("correlation_id")
 
