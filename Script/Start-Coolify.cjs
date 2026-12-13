@@ -43,6 +43,25 @@ async function start() {
   }
   if (env.JWT_ACCESS_SECRET === env.JWT_REFRESH_SECRET) throw new Error('Use different JWT access and refresh secrets.');
 
+  if (env.EVOLUTION_API_URL || env.EVOLUTION_API_KEY || env.WHATSAPP_CREDENTIALS_KEY) {
+    for (const urlKey of ['EVOLUTION_API_URL', 'PUBLIC_API_URL']) {
+      const value = (env[urlKey] ?? '').trim();
+      let parsed;
+      try { parsed = new URL(value); } catch { parsed = null; }
+      if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
+        throw new Error(`Set ${urlKey} to a valid http or https URL when WhatsApp Web is enabled.`);
+      }
+    }
+    const evoKey = (env.EVOLUTION_API_KEY ?? '').trim();
+    if (!evoKey || evoKey.startsWith('replace-with-')) {
+      throw new Error('Set EVOLUTION_API_KEY when WhatsApp Web is enabled.');
+    }
+    const credsKey = (env.WHATSAPP_CREDENTIALS_KEY ?? '').trim();
+    if (credsKey.length < 32 || credsKey.startsWith('replace-with-')) {
+      throw new Error('Set WHATSAPP_CREDENTIALS_KEY to a random secret of at least 32 characters.');
+    }
+  }
+
   if (process.env.CRM_RUN_MIGRATIONS === 'true') {
     if (!process.env.DATABASE_URL) throw new Error('Set DATABASE_URL before enabling startup migrations.');
     const status = await run([require.resolve('prisma/build/index.js'), 'migrate', 'deploy']);

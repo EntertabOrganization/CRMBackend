@@ -106,7 +106,16 @@ export type FormEntityBinding = { id:string; workspaceId:string; submissionId:st
 export type FormUpload = { id:string; workspaceId:string; formId:string; fieldKey?:string|null; status:'UPLOADING'|'QUARANTINED'|'CLEAN'|'INFECTED'|'FAILED'; mimeType:string; size:number; originalName?:string|null; contentStored?:boolean; ownerTokenHash:string; expiresAt:Date; storageReference?:string|null };
 
 export type Channel = { id:string; workspaceId:string; name:string; type:string; active:boolean; serviceUserId?:string|null; unknownCustomerPolicy:'CREATE_CONTACT'|'CREATE_LEAD'|'KEEP_UNLINKED'|'REQUIRE_AGENT_CONFIRMATION' };
-export type ChannelConnection = { id:string; workspaceId:string; channelId:string; providerKey:string; channelType:string; status:'DISCONNECTED'|'CONNECTING'|'ACTIVE'|'DEGRADED'|'DISABLED'|'ERROR'; externalAccountId?:string|null; capabilities:string[]; secretReference?:string|null };
+export type ChannelConnectionStatus = 'PENDING_QR'|'DISCONNECTED'|'CONNECTING'|'ACTIVE'|'DEGRADED'|'DISABLED'|'ERROR';
+export type ChannelConnection = {
+  id:string; workspaceId:string; channelId:string; providerKey:string; channelType:string;
+  status:ChannelConnectionStatus; externalAccountId?:string|null; capabilities:string[]; secretReference?:string|null;
+  evolutionInstanceName?:string|null; evolutionInstanceId?:string|null;
+  encryptedToken?:string|null; encryptedWebhookSecret?:string|null;
+  qrCodeBase64?:string|null; qrCodeText?:string|null; pairingCode?:string|null;
+  phoneNumber?:string|null; connectedJid?:string|null; profileName?:string|null;
+  lastQrUpdatedAt?:Date|null; lastConnectedAt?:Date|null; lastDisconnectedAt?:Date|null; lastStatusCheckedAt?:Date|null;
+};
 export type QueueRoutingRule = { id:string; priority:number; field:'priority'|'channelId'|'contactId'|'companyId'; operator:'EQ'|'IN'; value:string|string[]; targetUserId?:string|null };
 export type ContactQueue = { id:string; workspaceId:string; name:string; channelId?:string|null; routingMode:'FIXED'|'ROUND_ROBIN'|'LEAST_LOADED'|'BROADCAST'|'CUSTOMER_OWNER'|'RULE_BASED'; fixedUserId?:string|null; maxConcurrentPerAgent?:number|null; reopenWindowMinutes:number; active:boolean; roundRobinCursor:number; workCalendar?:WorkCalendar; slaPolicyId?:string|null; departmentIds?:string[]; routingRules?:QueueRoutingRule[] };
 export type QueueMember = { id:string; workspaceId:string; queueId:string; userId:string; order:number; capacityOverride?:number|null; active:boolean; available:boolean; absent:boolean };
@@ -114,7 +123,8 @@ export type WorkCalendar = { timezone:string; workingDays:number[]; startHour:nu
 export type SlaPolicy = { id:string; workspaceId:string; name:string; version:number; active:boolean; firstResponseMinutes:number; nextResponseMinutes:number; resolutionMinutes:number; pauseOnWaitingCustomer:boolean; transferBehavior:'CONTINUE'|'RESET' };
 export type CustomerIdentity = { id:string; workspaceId:string; connectionId:string; kind:string; normalizedValue:string; contactId?:string|null; companyId?:string|null; ambiguous:boolean };
 export type Conversation = { id:string; workspaceId:string; channelId:string; queueId?:string|null; status:'OPEN'|'WAITING_AGENT'|'WAITING_CUSTOMER'|'CLOSED'; customerIdentityId:string; primaryContactId?:string|null; primaryCompanyId?:string|null; primaryDealId?:string|null; currentAssigneeUserId?:string|null; openedAt:Date; closedAt?:Date|null; lastCustomerMessageAt?:Date|null; lastAgentMessageAt?:Date|null; reopenUntil?:Date|null; priority:'NORMAL'|'HIGH'|'URGENT'; version:number };
-export type ConversationMessage = { id:string; workspaceId:string; conversationId:string; connectionId?:string|null; direction:'INBOUND'|'OUTBOUND'|'SYSTEM'; senderType:'CUSTOMER'|'USER'|'SYSTEM'|'PROVIDER'; senderUserId?:string|null; externalMessageId?:string|null; clientMessageId?:string|null; messageType:string; body:string; occurredAt:Date; deliveryStatus?:'QUEUED'|'SENT'|'DELIVERED'|'READ'|'FAILED'|null };
+export type ConversationMessageMedia = { mediatype:'image'|'document'|'video'|'audio'; media:string; mimetype?:string; caption?:string; fileName?:string };
+export type ConversationMessage = { id:string; workspaceId:string; conversationId:string; connectionId?:string|null; direction:'INBOUND'|'OUTBOUND'|'SYSTEM'; senderType:'CUSTOMER'|'USER'|'SYSTEM'|'PROVIDER'; senderUserId?:string|null; externalMessageId?:string|null; clientMessageId?:string|null; messageType:string; body:string; media?:ConversationMessageMedia|null; occurredAt:Date; deliveryStatus?:'QUEUED'|'SENDING'|'SENT'|'DELIVERED'|'READ'|'FAILED'|null };
 export type ConversationAssignment = { id:string; workspaceId:string; conversationId:string; userId?:string|null; queueId?:string|null; assignedAt:Date; endedAt?:Date|null; actorUserId?:string|null };
 export type ConversationTransfer = { id:string; workspaceId:string; conversationId:string; fromUserId?:string|null; toUserId?:string|null; fromQueueId?:string|null; toQueueId?:string|null; actorUserId:string; reason?:string|null; createdAt:Date };
 export type ChannelProviderEvent = { id:string; workspaceId:string; connectionId:string; externalEventId:string; externalMessageId?:string|null; createdAt:Date };

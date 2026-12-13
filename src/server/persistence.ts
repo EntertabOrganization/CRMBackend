@@ -1,3 +1,4 @@
+import { lockDataQualityMerges, lockDataQualityScanJobs } from './intelligence/data-quality-persistence';
 import { Prisma } from '@prisma/client';
 import type { PrismaClient } from '@prisma/client';
 import { isDeepStrictEqual } from 'node:util';
@@ -236,6 +237,10 @@ const EXTRA_COLLECTIONS: ExtraCollection[] = [
   { key: 'calendarSyncCredentials', model: 'calendarSyncCredential' },
   { key: 'calendarSyncMappings', model: 'calendarSyncMapping' },
   { key: 'calendarSyncConflicts', model: 'calendarSyncConflict' },
+  { key: 'webhookSubscriptions', model: 'webhookSubscription' },
+  { key: 'webhookDeliveries', model: 'webhookDelivery' },
+  { key: 'incomingWebhooks', model: 'incomingWebhook' },
+  { key: 'incomingWebhookLogs', model: 'incomingWebhookLog', nullableJson: ['requestSummary'] },
 ];
 
 const PACK_COLLECTIONS: Array<keyof DbState> = [
@@ -246,8 +251,8 @@ const PACK_COLLECTIONS: Array<keyof DbState> = [
   'customerConversations','conversationMessages','conversationAssignments','conversationTransfers','channelProviderEvents','slaPolicies','slaTimers','backgroundJobs',
   'entitlementGrants','retentionRecords','intelligenceJobs','duplicateRules','duplicateKeys','duplicateCandidates','duplicateExclusions',
   'mergeOperations','mergeRedirects','qualityRules','qualityFindings','qualityScores','importJobs','importRows','exportJobs','privateArtifacts',
-  'apiApplications','apiCredentials','integrationConnections','externalEntityLinks','syncRuns','syncConflicts','webhookSubscriptions',
-  'webhookDeliveries','integrationProviderEvents','trafficSources','sourceRules','visitors','visitorSessions','attributionTouches',
+  'apiApplications','apiCredentials','integrationConnections','externalEntityLinks','syncRuns','syncConflicts',
+  'integrationProviderEvents','trafficSources','sourceRules','visitors','visitorSessions','attributionTouches',
   'visitorIdentityLinks','trackingAssets','sourceOverrides','adCampaigns','marketingCosts','attributionModelVersions','attributionSettings',
   'attributionResults','analyticsFacts','analyticsFreshness','metricVersions','semanticDatasets','analyticsReports','dashboards','kpiTargets',
   'reportSchedules','reportScheduleRuns','biCredentials',
@@ -623,6 +628,8 @@ export async function persistState(client: PrismaClient, before: DbState, after:
 
 /** Owning services may join an existing domain transaction without introducing a second commit. */
 export async function persistStateInTransaction(tx: Prisma.TransactionClient,before: DbState,after: DbState): Promise<void> {
+      await lockDataQualityScanJobs(tx, before, after);
+      await lockDataQualityMerges(tx,before,after);
       const previousInvitations = new Set(before.workspaceInvitations.map((row) => row.id));
       for (const invitation of after.workspaceInvitations.filter((row) => !previousInvitations.has(row.id))) {
         const { workspaceId, email } = invitation;

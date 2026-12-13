@@ -1,11 +1,14 @@
+import { randomBytes } from "node:crypto";
 import type { ActorContext } from "../access-service";
 import { AppError, conflict } from "../errors";
 import type { InMemoryStore } from "../store";
 import type {
   Channel,
+  ChannelConnection,
   ContactQueue,
   Conversation,
   ConversationMessage,
+  ConversationMessageMedia,
   QueueMember,
   SlaPolicy,
   SlaTimer,
@@ -18,6 +21,25 @@ import type {
 } from "./channel-connectors";
 import type { CrmCoreService } from "../crm-core-service";
 import type { CrmPipelineService } from "../crm-pipeline-service";
+import { EvolutionClient } from "./evolution-client";
+import {
+  decryptWhatsappSecret,
+  encryptWhatsappSecret,
+  getEvolutionConfig,
+} from "./whatsapp-config";
+import {
+  deliveryStatusRank,
+  EvolutionChannelConnector,
+  extractPhoneFromJid,
+  extractWhatsappMessageContent,
+  mapEvolutionAckStatus,
+  mapEvolutionStateToConnectionStatus,
+  parseEvolutionWebhookPayload,
+  splitDisplayName,
+  verifyEvolutionWebhookSecret,
+  WHATSAPP_WEB_PROVIDER_KEY,
+  type EvolutionClientFactory,
+} from "./whatsapp-evolution";
 
 type Access = {
   requireScope(actor: ActorContext, key: string): unknown;
@@ -97,13 +119,13 @@ export class ContactCenterService {
     const channel = this.channel(actor.workspaceId, input.channelId);
     const connector = this.connectors.get(input.providerKey);
     const supported = connector.capabilities();
-    const row = {
+    const row: ChannelConnection = {
       id: this.store.id(),
       workspaceId: actor.workspaceId,
       channelId: channel.id,
       providerKey: input.providerKey,
       channelType: channel.type,
-      status: "ACTIVE" as const,
+      status: "ACTIVE",
       externalAccountId: input.externalAccountId ?? null,
       capabilities: [...(input.capabilities ?? supported.deliveryStates)],
       secretReference: input.secretReference ?? null,
@@ -115,9 +137,320 @@ export class ContactCenterService {
       "ChannelConnection",
       row.id,
       null,
-      { ...row, secretReference: row.secretReference ? "[REDACTED]" : null },
+      this.safeConnection(row),
     );
     return this.safeConnection(row);
+  }
+  setEvolutionClientFactory(factory: EvolutionClientFactory) {
+    const connector = this.connectors.get(WHATSAPP_WEB_PROVIDER_KEY);
+    if (connector instanceof EvolutionChannelConnector) {
+      connector.setClientFactory(factory);
+    }
+  }
+  async createConnectionAsync(
+    actor: ActorContext,
+    input: {
+      channelId: string;
+      providerKey: string;
+      externalAccountId?: string;
+      capabilities?: string[];
+      secretReference?: string;
+      phoneNumber?: string;
+      instanceName?: string;
+    },
+  ) {
+    if (input.providerKey !== WHATSAPP_WEB_PROVIDER_KEY) {
+      return this.createConnection(actor, input);
+    }
+    this.support.require(actor, "contact_center.channel_manage");
+    const channel = this.channel(actor.workspaceId, input.channelId);
+    const connector = this.evolutionConnector();
+    const config = getEvolutionConfig();
+    const connectionId = this.store.id();
+    const rawName = (input.instanceName ?? "")
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]/g, "")
+      .slice(0, 32);
+    const suffix = connectionId.replace(/-/g, "").slice(0, 12);
+    const instanceName = rawName ? `${rawName}_${suffix}` : `snouhy_wa_${suffix}`;
+    if (
+      this.store.state.channelConnections.some(
+        (x) => x.evolutionInstanceName === instanceName && x.status !== "DISABLED",
+      )
+    ) {
+      throw conflict("CHANNEL_CONNECTION_EXISTS", "WhatsApp instance name is already in use.");
+    }
+
+    const phoneDigits = input.phoneNumber
+      ? input.phoneNumber.replace(/\D/g, "") || undefined
+      : undefined;
+    const generatedToken = randomBytes(24).toString("hex");
+    const webhookSecret = randomBytes(32).toString("base64url");
+    const client = connector.getClient();
+
+    const created = await client.createInstance({
+      instanceName,
+      token: generatedToken,
+      number: phoneDigits,
+      qrcode: false,
+    });
+    const instanceToken = created.hash?.trim() || generatedToken;
+    try {
+      await client.setInstanceWebhook(instanceName, {
+        connectionId,
+        publicApiUrl: config.publicApiUrl,
+        webhookSecret,
+        instanceToken,
+      });
+    } catch (error) {
+      await client.deleteInstance(instanceName).catch(() => undefined);
+      throw error;
+    }
+
+    const encryptedToken = encryptWhatsappSecret(instanceToken);
+    const encryptedWebhookSecret = encryptWhatsappSecret(webhookSecret);
+    const supported = connector.capabilities();
+    const now = new Date();
+    const row: ChannelConnection = {
+      id: connectionId,
+      workspaceId: actor.workspaceId,
+      channelId: channel.id,
+      providerKey: WHATSAPP_WEB_PROVIDER_KEY,
+      channelType: channel.type,
+      status: "PENDING_QR",
+      externalAccountId: instanceName,
+      capabilities: [...(input.capabilities ?? supported.deliveryStates)],
+      secretReference: null,
+      evolutionInstanceName: instanceName,
+      evolutionInstanceId: created.instance.instanceId ?? null,
+      encryptedToken,
+      encryptedWebhookSecret,
+      qrCodeBase64: created.qrcode?.base64 ?? null,
+      qrCodeText: created.qrcode?.code ?? null,
+      pairingCode: created.qrcode?.pairingCode ?? null,
+      phoneNumber: phoneDigits ?? null,
+      connectedJid: null,
+      profileName: null,
+      lastQrUpdatedAt: created.qrcode?.base64 ? now : null,
+      lastConnectedAt: null,
+      lastDisconnectedAt: null,
+      lastStatusCheckedAt: now,
+    };
+    this.store.state.channelConnections.push(row);
+    this.support.audit(
+      actor,
+      "CONTACT_CENTER.CONNECTION_CREATED",
+      "ChannelConnection",
+      row.id,
+      null,
+      this.safeConnection(row),
+    );
+    return this.safeConnection(row);
+  }
+  getConnection(actor: ActorContext, connectionId: string) {
+    this.support.require(actor, "contact_center.channel_manage");
+    return this.safeConnection(this.connection(actor.workspaceId, connectionId));
+  }
+  async getWhatsappConnectionQr(
+    actor: ActorContext,
+    connectionId: string,
+    options?: { phoneNumber?: string },
+  ) {
+    this.support.require(actor, "contact_center.channel_manage");
+    const conn = this.connection(actor.workspaceId, connectionId);
+    if (conn.providerKey !== WHATSAPP_WEB_PROVIDER_KEY || !conn.evolutionInstanceName) {
+      throw conflict("CHANNEL_CONFIGURATION_INVALID", "Connection is not a WhatsApp Web connection.");
+    }
+    if (conn.status === "DISABLED") {
+      throw conflict("CHANNEL_CONNECTION_INACTIVE", "WhatsApp Web connection is disabled.");
+    }
+    if (conn.status === "ACTIVE") {
+      return {
+        connectionId: conn.id,
+        status: conn.status,
+        instanceName: conn.evolutionInstanceName,
+        qrCodeBase64: null,
+        qrCodeText: null,
+        pairingCode: null,
+        phoneNumber: conn.phoneNumber ?? null,
+        profileName: conn.profileName ?? null,
+        lastQrUpdatedAt: conn.lastQrUpdatedAt ?? null,
+      };
+    }
+
+    const phoneDigits = options?.phoneNumber
+      ? options.phoneNumber.replace(/\D/g, "") || undefined
+      : conn.phoneNumber ?? undefined;
+    const instanceToken = conn.encryptedToken
+      ? decryptWhatsappSecret(conn.encryptedToken)
+      : undefined;
+    const client = this.evolutionConnector().getClient();
+    const res = await client.connectInstance(conn.evolutionInstanceName, {
+      number: phoneDigits,
+      instanceToken,
+    });
+    const now = new Date();
+    if (res.state && res.state.toLowerCase() === "open") {
+      conn.status = "ACTIVE";
+      conn.qrCodeBase64 = null;
+      conn.qrCodeText = null;
+      conn.pairingCode = null;
+      conn.lastConnectedAt = now;
+    } else {
+      conn.status = "PENDING_QR";
+      if (res.base64) conn.qrCodeBase64 = res.base64;
+      if (res.code) conn.qrCodeText = res.code;
+      if (res.pairingCode) conn.pairingCode = res.pairingCode;
+      if (phoneDigits) conn.phoneNumber = phoneDigits;
+      if (res.base64 || res.code || res.pairingCode) conn.lastQrUpdatedAt = now;
+    }
+    conn.lastStatusCheckedAt = now;
+    return {
+      connectionId: conn.id,
+      status: conn.status,
+      instanceName: conn.evolutionInstanceName,
+      qrCodeBase64: conn.qrCodeBase64 ?? null,
+      qrCodeText: conn.qrCodeText ?? null,
+      pairingCode: conn.pairingCode ?? null,
+      phoneNumber: conn.phoneNumber ?? null,
+      profileName: conn.profileName ?? null,
+      lastQrUpdatedAt: conn.lastQrUpdatedAt ?? null,
+    };
+  }
+  async refreshConnectionStatus(actor: ActorContext, connectionId: string) {
+    this.support.require(actor, "contact_center.channel_manage");
+    const conn = this.connection(actor.workspaceId, connectionId);
+    if (conn.providerKey !== WHATSAPP_WEB_PROVIDER_KEY || !conn.evolutionInstanceName) {
+      return {
+        connectionId: conn.id,
+        status: conn.status,
+        evolutionState: null,
+        qrCodeBase64: null,
+        pairingCode: null,
+        phoneNumber: conn.phoneNumber ?? null,
+        profileName: conn.profileName ?? null,
+        lastConnectedAt: conn.lastConnectedAt ?? null,
+        lastDisconnectedAt: conn.lastDisconnectedAt ?? null,
+        lastStatusCheckedAt: conn.lastStatusCheckedAt ?? null,
+      };
+    }
+    if (conn.status === "DISABLED") {
+      return {
+        connectionId: conn.id,
+        status: conn.status,
+        evolutionState: "close",
+        qrCodeBase64: null,
+        pairingCode: null,
+        phoneNumber: conn.phoneNumber ?? null,
+        profileName: conn.profileName ?? null,
+        lastConnectedAt: conn.lastConnectedAt ?? null,
+        lastDisconnectedAt: conn.lastDisconnectedAt ?? null,
+        lastStatusCheckedAt: conn.lastStatusCheckedAt ?? null,
+      };
+    }
+    const instanceToken = conn.encryptedToken
+      ? decryptWhatsappSecret(conn.encryptedToken)
+      : undefined;
+    const client = this.evolutionConnector().getClient();
+    const stateRes = await client.getConnectionState(conn.evolutionInstanceName, instanceToken);
+    const evolutionState = stateRes.instance.state;
+    const nextStatus = mapEvolutionStateToConnectionStatus(evolutionState);
+    const now = new Date();
+    const prevStatus = conn.status;
+    conn.status = nextStatus;
+    conn.lastStatusCheckedAt = now;
+    if (nextStatus === "ACTIVE") {
+      conn.qrCodeBase64 = null;
+      conn.qrCodeText = null;
+      conn.pairingCode = null;
+      if (prevStatus !== "ACTIVE") conn.lastConnectedAt = now;
+    } else if (nextStatus === "DISCONNECTED") {
+      conn.qrCodeBase64 = null;
+      conn.qrCodeText = null;
+      conn.pairingCode = null;
+      if (prevStatus === "ACTIVE") conn.lastDisconnectedAt = now;
+    }
+    return {
+      connectionId: conn.id,
+      status: conn.status,
+      evolutionState,
+      qrCodeBase64: conn.qrCodeBase64 ?? null,
+      pairingCode: conn.pairingCode ?? null,
+      phoneNumber: conn.phoneNumber ?? null,
+      profileName: conn.profileName ?? null,
+      lastConnectedAt: conn.lastConnectedAt ?? null,
+      lastDisconnectedAt: conn.lastDisconnectedAt ?? null,
+      lastStatusCheckedAt: conn.lastStatusCheckedAt ?? null,
+    };
+  }
+  async disconnectConnection(actor: ActorContext, connectionId: string) {
+    this.support.require(actor, "contact_center.channel_manage");
+    const conn = this.connection(actor.workspaceId, connectionId);
+    if (conn.providerKey === WHATSAPP_WEB_PROVIDER_KEY && conn.evolutionInstanceName) {
+      const instanceToken = conn.encryptedToken
+        ? decryptWhatsappSecret(conn.encryptedToken)
+        : undefined;
+      const client = this.evolutionConnector().getClient();
+      try {
+        await client.logoutInstance(conn.evolutionInstanceName, instanceToken);
+      } catch (error) {
+        if (
+          !(error instanceof AppError) ||
+          (error.status !== 400 && error.status !== 404)
+        ) {
+          throw error;
+        }
+      }
+    }
+    const now = new Date();
+    conn.status = "DISCONNECTED";
+    conn.qrCodeBase64 = null;
+    conn.qrCodeText = null;
+    conn.pairingCode = null;
+    conn.lastDisconnectedAt = now;
+    conn.lastStatusCheckedAt = now;
+    this.support.audit(
+      actor,
+      "CONTACT_CENTER.CONNECTION_DISCONNECTED",
+      "ChannelConnection",
+      conn.id,
+      null,
+      this.safeConnection(conn),
+    );
+    return this.safeConnection(conn);
+  }
+  async deleteConnection(actor: ActorContext, connectionId: string) {
+    this.support.require(actor, "contact_center.channel_manage");
+    const conn = this.connection(actor.workspaceId, connectionId);
+    if (conn.providerKey === WHATSAPP_WEB_PROVIDER_KEY && conn.evolutionInstanceName) {
+      const client = this.evolutionConnector().getClient();
+      try {
+        await client.deleteInstance(conn.evolutionInstanceName);
+      } catch (error) {
+        if (!(error instanceof AppError) || error.status !== 404) {
+          throw error;
+        }
+      }
+    }
+    const now = new Date();
+    conn.status = "DISABLED";
+    conn.encryptedToken = null;
+    conn.encryptedWebhookSecret = null;
+    conn.qrCodeBase64 = null;
+    conn.qrCodeText = null;
+    conn.pairingCode = null;
+    conn.lastDisconnectedAt = now;
+    conn.lastStatusCheckedAt = now;
+    this.support.audit(
+      actor,
+      "CONTACT_CENTER.CONNECTION_DELETED",
+      "ChannelConnection",
+      conn.id,
+      null,
+      this.safeConnection(conn),
+    );
+    return this.safeConnection(conn);
   }
   listChannels(actor: ActorContext) {
     this.support.require(actor, "conversation.read");
@@ -343,14 +676,22 @@ export class ContactCenterService {
     now = new Date(),
   ) {
     const connection = this.store.state.channelConnections.find(
-      (x) => x.id === connectionId && x.status === "ACTIVE",
+      (x) => x.id === connectionId,
     );
-    if (!connection)
+    if (
+      !connection ||
+      (connection.providerKey === WHATSAPP_WEB_PROVIDER_KEY
+        ? connection.status === "DISABLED"
+        : connection.status !== "ACTIVE")
+    )
       throw new AppError(
         "CHANNEL_CONNECTION_INACTIVE",
         "Channel connection is inactive.",
         404,
       );
+    if (connection.providerKey === WHATSAPP_WEB_PROVIDER_KEY) {
+      return this.handleWhatsappWebInbound(connection, headers, rawBody, now);
+    }
     const connector = this.connectors.get(connection.providerKey);
     const verified = await connector.verifyInbound(headers, rawBody);
     const event = connector.normalizeInbound(verified);
@@ -530,21 +871,47 @@ export class ContactCenterService {
         "Outbound message or active connection was not found.",
         404,
       );
-    if (["SENT", "DELIVERED", "READ"].includes(message.deliveryStatus ?? ""))
+    if (
+      message.externalMessageId ||
+      ["SENT", "DELIVERED", "READ"].includes(message.deliveryStatus ?? "")
+    )
       return message;
-    const result = await this.connectors
-      .get(connection.providerKey)
-      .sendMessage({
-        conversationId: message.conversationId,
-        localMessageId: message.id,
-        text: message.body,
-      });
-    message.externalMessageId = result.externalMessageId;
-    message.deliveryStatus = result.status;
     const conversation = this.conversation(
       message.workspaceId,
       message.conversationId,
     );
+    const identity = this.store.state.customerChannelIdentities.find(
+      (x) =>
+        x.id === conversation.customerIdentityId &&
+        x.workspaceId === message.workspaceId,
+    );
+    message.deliveryStatus = "SENDING";
+    try {
+      const result = await this.connectors
+        .get(connection.providerKey)
+        .sendMessage({
+          conversationId: message.conversationId,
+          localMessageId: message.id,
+          text: message.body,
+          recipient: identity?.normalizedValue,
+          connection,
+          media: message.media ?? null,
+        });
+      if (!message.externalMessageId) {
+        message.externalMessageId = result.externalMessageId;
+      }
+      if (
+        deliveryStatusRank(result.status) >
+        deliveryStatusRank(message.deliveryStatus)
+      ) {
+        message.deliveryStatus = result.status;
+      }
+    } catch (error) {
+      if (!message.externalMessageId) {
+        message.deliveryStatus = "QUEUED";
+        throw error;
+      }
+    }
     conversation.lastAgentMessageAt = message.occurredAt;
     conversation.status = "WAITING_CUSTOMER";
     this.satisfyResponseSla(conversation, message.occurredAt);
@@ -561,9 +928,9 @@ export class ContactCenterService {
   }
   list(actor: ActorContext) {
     this.support.require(actor, "conversation.read");
-    return this.store.state.customerConversations.filter(
-      (x) => x.workspaceId === actor.workspaceId && this.canUse(actor, x),
-    );
+    return this.store.state.customerConversations
+      .filter((x) => x.workspaceId === actor.workspaceId && this.canUse(actor, x))
+      .map((x) => this.decorateConversation(x));
   }
   get(actor: ActorContext, id: string) {
     this.support.require(actor, "conversation.read");
@@ -575,10 +942,10 @@ export class ContactCenterService {
         403,
       );
     return {
-      ...c,
-      messages: this.store.state.conversationMessages.filter(
-        (x) => x.conversationId === c.id,
-      ),
+      ...this.decorateConversation(c),
+      messages: this.store.state.conversationMessages
+        .filter((x) => x.conversationId === c.id)
+        .sort((a, b) => a.occurredAt.getTime() - b.occurredAt.getTime()),
       transfers: this.store.state.conversationTransfers.filter(
         (x) => x.conversationId === c.id,
       ),
@@ -587,7 +954,12 @@ export class ContactCenterService {
   async respond(
     actor: ActorContext,
     id: string,
-    input: { text: string; clientMessageId: string; aiGenerated?: boolean },
+    input: {
+      text?: string;
+      media?: ConversationMessageMedia;
+      clientMessageId: string;
+      aiGenerated?: boolean;
+    },
   ) {
     this.support.require(actor, "conversation.respond");
     const c = this.conversation(actor.workspaceId, id);
@@ -611,7 +983,14 @@ export class ContactCenterService {
         "AI assist permission is required.",
         403,
       );
-    const text = this.support.text(input.text, "text", 10000);
+    const media = input.media ?? null;
+    const rawText =
+      typeof input.text === "string"
+        ? input.text
+        : media
+          ? (media.caption ?? `[${media.mediatype.toUpperCase()}]`)
+          : "";
+    const text = this.support.text(rawText, "text", 10000);
     const existing = this.store.state.conversationMessages.find(
       (x) =>
         x.conversationId === c.id &&
@@ -631,6 +1010,10 @@ export class ContactCenterService {
         x.channelId === c.channelId &&
         x.status === "ACTIVE",
     );
+    const identity = this.store.state.customerChannelIdentities.find(
+      (x) =>
+        x.id === c.customerIdentityId && x.workspaceId === actor.workspaceId,
+    );
     const message: ConversationMessage = {
       id: this.store.id(),
       workspaceId: actor.workspaceId,
@@ -641,8 +1024,9 @@ export class ContactCenterService {
       senderUserId: actor.user.id,
       externalMessageId: null,
       clientMessageId: input.clientMessageId,
-      messageType: "TEXT",
+      messageType: media ? media.mediatype.toUpperCase() : "TEXT",
       body: text,
+      media,
       occurredAt: new Date(),
       deliveryStatus: "QUEUED",
     };
@@ -651,6 +1035,7 @@ export class ContactCenterService {
       messageId: message.id,
     });
     if (!connection) return message;
+    message.deliveryStatus = "SENDING";
     try {
       const result = await this.connectors
         .get(connection.providerKey)
@@ -658,9 +1043,19 @@ export class ContactCenterService {
           conversationId: c.id,
           localMessageId: message.id,
           text: message.body,
+          recipient: identity?.normalizedValue,
+          connection,
+          media,
         });
-      message.externalMessageId = result.externalMessageId;
-      message.deliveryStatus = result.status;
+      if (!message.externalMessageId) {
+        message.externalMessageId = result.externalMessageId;
+      }
+      if (
+        deliveryStatusRank(result.status) >
+        deliveryStatusRank(message.deliveryStatus)
+      ) {
+        message.deliveryStatus = result.status;
+      }
       c.lastAgentMessageAt = message.occurredAt;
       c.status = "WAITING_CUSTOMER";
       this.satisfyResponseSla(c, message.occurredAt);
@@ -670,6 +1065,23 @@ export class ContactCenterService {
       });
       return message;
     } catch (error) {
+      if (message.externalMessageId) {
+        if (
+          deliveryStatusRank("SENT") >
+          deliveryStatusRank(message.deliveryStatus)
+        ) {
+          message.deliveryStatus = "SENT";
+        }
+        c.lastAgentMessageAt = message.occurredAt;
+        c.status = "WAITING_CUSTOMER";
+        this.satisfyResponseSla(c, message.occurredAt);
+        this.pauseForWaitingCustomer(c, message.occurredAt);
+        this.support.event(actor, "MESSAGE_SENT", "CONVERSATION", c.id, {
+          messageId: message.id,
+        });
+        return message;
+      }
+      message.deliveryStatus = "QUEUED";
       this.store.state.backgroundJobs.push({
         id: this.store.id(),
         workspaceId: actor.workspaceId,
@@ -1759,6 +2171,578 @@ export class ContactCenterService {
       ? actual === rule.value
       : Array.isArray(rule.value) && rule.value.includes(actual);
   }
+  private handleWhatsappWebInbound(
+    connection: ChannelConnection,
+    headers: Record<string, string>,
+    rawBody: string,
+    now: Date,
+  ): { handled: boolean; event: string; duplicate?: boolean; ignored?: boolean } {
+    verifyEvolutionWebhookSecret(connection, headers);
+    const parsed = parseEvolutionWebhookPayload(rawBody, now);
+    if (
+      connection.evolutionInstanceName &&
+      parsed.instance &&
+      parsed.instance !== connection.evolutionInstanceName
+    ) {
+      throw new AppError(
+        "CHANNEL_PROVIDER_VERIFICATION_FAILED",
+        "Channel provider verification failed.",
+        401,
+      );
+    }
+
+    return this.store.atomicSync(() => {
+      if (parsed.event === "QRCODE_UPDATED") {
+        const data = (parsed.data ?? {}) as Record<string, unknown>;
+        const qr = ((data.qrcode ?? data) ?? {}) as Record<string, unknown>;
+        const base64 = typeof qr.base64 === "string" && qr.base64 ? qr.base64 : null;
+        const code = typeof qr.code === "string" && qr.code ? qr.code : null;
+        const pairingCode =
+          typeof qr.pairingCode === "string" && qr.pairingCode ? qr.pairingCode : null;
+        if (base64) connection.qrCodeBase64 = base64;
+        if (code) connection.qrCodeText = code;
+        if (pairingCode) connection.pairingCode = pairingCode;
+        if (base64 || code || pairingCode) {
+          connection.lastQrUpdatedAt = now;
+          if (connection.status !== "ACTIVE") {
+            connection.status = "PENDING_QR";
+          }
+        }
+        connection.lastStatusCheckedAt = now;
+        this.support.serviceEvent(
+          connection.workspaceId,
+          "CONTACT_CENTER_CONNECTION_QR_UPDATED",
+          "CHANNEL_CONNECTION",
+          connection.id,
+          { status: connection.status },
+        );
+        return {
+          handled: true,
+          event: "QRCODE_UPDATED",
+        };
+      }
+
+      if (parsed.event === "CONNECTION_UPDATE") {
+        const data = (parsed.data ?? {}) as Record<string, unknown>;
+        const rawState = typeof data.state === "string" ? data.state : typeof data.status === "string" ? data.status : null;
+        const nextStatus = mapEvolutionStateToConnectionStatus(rawState);
+        const prevStatus = connection.status;
+        connection.status = nextStatus;
+        connection.lastStatusCheckedAt = now;
+        if (nextStatus === "ACTIVE") {
+          connection.qrCodeBase64 = null;
+          connection.qrCodeText = null;
+          connection.pairingCode = null;
+          if (prevStatus !== "ACTIVE") connection.lastConnectedAt = now;
+          if (typeof data.wuid === "string" && data.wuid) {
+            connection.connectedJid = data.wuid;
+            const digits = extractPhoneFromJid(data.wuid);
+            if (digits) connection.phoneNumber = digits;
+          }
+          if (typeof data.profileName === "string" && data.profileName) {
+            connection.profileName = data.profileName;
+          }
+        } else if (nextStatus === "DISCONNECTED") {
+          connection.qrCodeBase64 = null;
+          connection.qrCodeText = null;
+          connection.pairingCode = null;
+          connection.lastDisconnectedAt = now;
+        }
+        this.support.serviceEvent(
+          connection.workspaceId,
+          "CONTACT_CENTER_CONNECTION_STATUS_UPDATED",
+          "CHANNEL_CONNECTION",
+          connection.id,
+          { status: connection.status },
+        );
+        return {
+          handled: true,
+          event: "CONNECTION_UPDATE",
+        };
+      }
+
+      if (parsed.event === "MESSAGES_UPDATE") {
+        const items = Array.isArray(parsed.data) ? parsed.data : [parsed.data];
+        let updatedCount = 0;
+        for (const item of items) {
+          if (!item || typeof item !== "object") continue;
+          const entry = item as Record<string, unknown>;
+          const key = (entry.key ?? {}) as Record<string, unknown>;
+          const update = (entry.update ?? {}) as Record<string, unknown>;
+          const messageId =
+            typeof entry.keyId === "string" && entry.keyId
+              ? entry.keyId
+              : typeof key.id === "string" && key.id
+                ? key.id
+                : null;
+          const mapped = mapEvolutionAckStatus(entry.status ?? update.status);
+          if (!messageId || !mapped) continue;
+
+          const eventId = `wa_update:${messageId}:${mapped}`;
+          const dupEvent = this.store.state.channelProviderEvents.find(
+            (x) => x.connectionId === connection.id && x.externalEventId === eventId,
+          );
+          if (dupEvent) continue;
+
+          const message = this.store.state.conversationMessages.find(
+            (x) =>
+              x.workspaceId === connection.workspaceId &&
+              x.connectionId === connection.id &&
+              x.externalMessageId === messageId,
+          );
+          if (message) {
+            const currentRank = deliveryStatusRank(message.deliveryStatus);
+            const nextRank = deliveryStatusRank(mapped);
+            if (mapped === "FAILED" || nextRank > currentRank) {
+              message.deliveryStatus = mapped;
+              this.support.serviceEvent(
+                connection.workspaceId,
+                `MESSAGE_${mapped}`,
+                "CONVERSATION",
+                message.conversationId,
+                { messageId: message.id },
+              );
+              updatedCount += 1;
+            }
+          }
+          this.store.state.channelProviderEvents.push({
+            id: this.store.id(),
+            workspaceId: connection.workspaceId,
+            connectionId: connection.id,
+            externalEventId: eventId,
+            externalMessageId: messageId,
+            createdAt: now,
+          });
+        }
+        return updatedCount > 0
+          ? { handled: true, event: "MESSAGES_UPDATE" }
+          : { handled: true, event: "MESSAGES_UPDATE", ignored: true };
+      }
+
+      if (parsed.event === "MESSAGES_UPSERT") {
+        const rawItems = Array.isArray(parsed.data) ? parsed.data : [parsed.data];
+        let lastResult: { handled: boolean; event: string; duplicate?: boolean; ignored?: boolean } = {
+          handled: true,
+          event: "MESSAGES_UPSERT",
+          ignored: true,
+        };
+
+        for (const rawItem of rawItems) {
+          if (!rawItem || typeof rawItem !== "object") continue;
+          const payload = rawItem as Record<string, unknown>;
+          const key = (payload.key ?? {}) as Record<string, unknown>;
+          const externalMessageId = typeof key.id === "string" ? key.id.trim() : "";
+          const remoteJid =
+            typeof key.remoteJid === "string" && key.remoteJid.includes("@lid") && typeof key.remoteJidAlt === "string"
+              ? key.remoteJidAlt
+              : typeof key.remoteJid === "string"
+                ? key.remoteJid
+                : "";
+          const fromMe = Boolean(key.fromMe);
+
+          if (!externalMessageId) {
+            throw new AppError("CHANNEL_EVENT_INVALID", "WhatsApp message ID is missing.", 400);
+          }
+
+          const phoneDigits = extractPhoneFromJid(remoteJid);
+          if (!phoneDigits) {
+            lastResult = { handled: true, event: "MESSAGES_UPSERT", ignored: true };
+            continue;
+          }
+
+          const eventId = `wa_upsert:${externalMessageId}`;
+          const existingMessage = this.store.state.conversationMessages.find(
+            (x) =>
+              x.workspaceId === connection.workspaceId &&
+              x.connectionId === connection.id &&
+              x.externalMessageId === externalMessageId,
+          );
+          if (existingMessage) {
+            // Also ignores fromMe messages already created by the CRM.
+            lastResult = fromMe
+              ? { handled: true, event: "MESSAGES_UPSERT", duplicate: true, ignored: true }
+              : { handled: true, event: "MESSAGES_UPSERT", duplicate: true };
+            continue;
+          }
+          const existingEvent = this.store.state.channelProviderEvents.find(
+            (x) => x.connectionId === connection.id && x.externalEventId === eventId,
+          );
+          if (existingEvent) {
+            lastResult = { handled: true, event: "MESSAGES_UPSERT", duplicate: true, ignored: true };
+            continue;
+          }
+
+          const { text, messageType } = extractWhatsappMessageContent(payload.message);
+          const rawTs = payload.messageTimestamp;
+          const occurredAt =
+            typeof rawTs === "number" && Number.isFinite(rawTs)
+              ? new Date(rawTs > 1_000_000_000_000 ? rawTs : rawTs * 1000)
+              : typeof rawTs === "string" && /^\d+$/.test(rawTs)
+                ? new Date(Number(rawTs) > 1_000_000_000_000 ? Number(rawTs) : Number(rawTs) * 1000)
+                : parsed.dateTime;
+          const pushName = typeof payload.pushName === "string" ? payload.pushName : null;
+
+          const identity = this.resolveIdentity(connection, phoneDigits);
+          const channel = this.channel(connection.workspaceId, connection.channelId);
+          if (!identity.contactId && !identity.companyId && !identity.ambiguous) {
+            if (channel.unknownCustomerPolicy === "CREATE_LEAD") {
+              this.applyUnknownCustomerPolicy(channel, identity, `+${phoneDigits}`);
+            } else {
+              this.ensureWhatsappContact(channel, identity, phoneDigits, fromMe ? null : pushName);
+            }
+          }
+
+          const queue = this.store.state.contactCenterQueues.find(
+            (x) =>
+              x.workspaceId === connection.workspaceId &&
+              x.active &&
+              (x.channelId === channel.id || !x.channelId),
+          );
+          let conversation = this.eligibleConversation(
+            connection.workspaceId,
+            channel.id,
+            identity.id,
+            now,
+          );
+
+          // Race guard: Evolution can deliver the fromMe MESSAGES_UPSERT echo
+          // before the CRM's sendText/sendMedia HTTP call returns and writes
+          // externalMessageId onto the CRM-created outbound message.
+          if (fromMe && conversation) {
+            const incomingTrimmed = text.trim();
+            const pendingCrmOutbound = this.store.state.conversationMessages
+              .filter((x) => {
+                if (
+                  x.workspaceId !== connection.workspaceId ||
+                  x.connectionId !== connection.id ||
+                  x.conversationId !== conversation!.id ||
+                  x.direction !== "OUTBOUND" ||
+                  x.senderType !== "USER" ||
+                  x.externalMessageId !== null ||
+                  (x.deliveryStatus !== "QUEUED" && x.deliveryStatus !== "SENDING")
+                ) {
+                  return false;
+                }
+                if (Math.abs(now.getTime() - x.occurredAt.getTime()) > 5 * 60_000) {
+                  return false;
+                }
+                const candidateTrimmed = x.body.trim();
+                if (candidateTrimmed === incomingTrimmed) return true;
+                if (
+                  x.media &&
+                  x.messageType === messageType &&
+                  candidateTrimmed.toLowerCase() === incomingTrimmed.toLowerCase()
+                ) {
+                  return true;
+                }
+                return false;
+              })
+              .sort((a, b) => a.occurredAt.getTime() - b.occurredAt.getTime())[0];
+
+            if (pendingCrmOutbound) {
+              pendingCrmOutbound.externalMessageId = externalMessageId;
+              if (
+                deliveryStatusRank("SENT") >
+                deliveryStatusRank(pendingCrmOutbound.deliveryStatus)
+              ) {
+                pendingCrmOutbound.deliveryStatus = "SENT";
+              }
+              this.store.state.channelProviderEvents.push({
+                id: this.store.id(),
+                workspaceId: connection.workspaceId,
+                connectionId: connection.id,
+                externalEventId: eventId,
+                externalMessageId,
+                createdAt: now,
+              });
+              lastResult = {
+                handled: true,
+                event: "MESSAGES_UPSERT",
+                duplicate: true,
+                ignored: true,
+              };
+              continue;
+            }
+          }
+
+          const needsNextResponse = Boolean(
+            !fromMe &&
+              conversation?.lastAgentMessageAt &&
+              (!conversation.lastCustomerMessageAt ||
+                conversation.lastAgentMessageAt >= conversation.lastCustomerMessageAt),
+          );
+          if (conversation?.status === "CLOSED") {
+            this.reopenSystem(conversation, now);
+            this.support.serviceEvent(
+              conversation.workspaceId,
+              "CONVERSATION_REOPENED",
+              "CONVERSATION",
+              conversation.id,
+              { source: fromMe ? "WHATSAPP_DEVICE_OUTBOUND" : "INBOUND_MESSAGE" },
+            );
+          }
+          if (!conversation) {
+            conversation = {
+              id: this.store.id(),
+              workspaceId: connection.workspaceId,
+              channelId: channel.id,
+              queueId: queue?.id ?? null,
+              status: fromMe ? "WAITING_CUSTOMER" : "WAITING_AGENT",
+              customerIdentityId: identity.id,
+              primaryContactId: identity.contactId ?? null,
+              primaryCompanyId: identity.companyId ?? null,
+              primaryDealId: null,
+              currentAssigneeUserId: null,
+              openedAt: now,
+              closedAt: null,
+              lastCustomerMessageAt: fromMe ? null : occurredAt,
+              lastAgentMessageAt: fromMe ? occurredAt : null,
+              reopenUntil: null,
+              priority: "NORMAL",
+              version: 1,
+            };
+            this.store.state.customerConversations.push(conversation);
+            this.support.serviceEvent(
+              conversation.workspaceId,
+              "CONVERSATION_CREATED",
+              "CONVERSATION",
+              conversation.id,
+              { channelId: channel.id },
+            );
+            if (!fromMe) {
+              if (queue) this.routeConversation(conversation, queue, now);
+              this.startSla(conversation, "FIRST_RESPONSE", now, queue);
+              this.startSla(conversation, "RESOLUTION", now, queue);
+            }
+          } else if (!conversation.primaryContactId && identity.contactId) {
+            conversation.primaryContactId = identity.contactId;
+          }
+
+          if (fromMe) {
+            // Message sent directly from WhatsApp device (not created by the CRM).
+            conversation.lastAgentMessageAt = occurredAt;
+            conversation.status = "WAITING_CUSTOMER";
+            this.satisfyResponseSla(conversation, occurredAt);
+            this.pauseForWaitingCustomer(conversation, occurredAt);
+          } else {
+            this.resumeSla(conversation.id, occurredAt);
+            if (
+              needsNextResponse &&
+              !this.store.state.slaTimers.some(
+                (x) =>
+                  x.conversationId === conversation!.id &&
+                  x.type === "NEXT_RESPONSE" &&
+                  !x.satisfiedAt,
+              )
+            ) {
+              this.startSla(conversation, "NEXT_RESPONSE", occurredAt, queue);
+            }
+            conversation.lastCustomerMessageAt = occurredAt;
+            conversation.status = conversation.currentAssigneeUserId
+              ? "OPEN"
+              : "WAITING_AGENT";
+          }
+
+          const message: ConversationMessage = {
+            id: this.store.id(),
+            workspaceId: connection.workspaceId,
+            conversationId: conversation.id,
+            connectionId: connection.id,
+            direction: fromMe ? "OUTBOUND" : "INBOUND",
+            senderType: fromMe ? "PROVIDER" : "CUSTOMER",
+            senderUserId: null,
+            externalMessageId,
+            clientMessageId: null,
+            messageType,
+            body: text,
+            occurredAt,
+            deliveryStatus: fromMe ? "SENT" : "DELIVERED",
+          };
+          this.store.state.conversationMessages.push(message);
+          this.store.state.channelProviderEvents.push({
+            id: this.store.id(),
+            workspaceId: connection.workspaceId,
+            connectionId: connection.id,
+            externalEventId: eventId,
+            externalMessageId,
+            createdAt: now,
+          });
+          this.support.serviceEvent(
+            conversation.workspaceId,
+            fromMe ? "MESSAGE_SENT" : "MESSAGE_RECEIVED",
+            "CONVERSATION",
+            conversation.id,
+            { messageId: message.id },
+          );
+          lastResult = { handled: true, event: "MESSAGES_UPSERT", duplicate: false };
+        }
+        return lastResult;
+      }
+
+      return { handled: false, event: parsed.event, ignored: true };
+    });
+  }
+  private decorateConversation(c: Conversation) {
+    const channel = this.store.state.communicationChannels.find(
+      (x) => x.id === c.channelId && x.workspaceId === c.workspaceId,
+    );
+    const identity = this.store.state.customerChannelIdentities.find(
+      (x) => x.id === c.customerIdentityId && x.workspaceId === c.workspaceId,
+    );
+    const contact = c.primaryContactId
+      ? this.store.state.crmContacts.find(
+          (x) => x.id === c.primaryContactId && x.workspaceId === c.workspaceId && !x.isDeleted,
+        )
+      : undefined;
+    const company = c.primaryCompanyId
+      ? this.store.state.crmCompanies.find(
+          (x) => x.id === c.primaryCompanyId && x.workspaceId === c.workspaceId && !x.isDeleted,
+        )
+      : undefined;
+    const deal = c.primaryDealId
+      ? this.store.state.crmDeals.find(
+          (x) => x.id === c.primaryDealId && x.workspaceId === c.workspaceId && !x.isDeleted,
+        )
+      : undefined;
+    const lead = this.store.state.crmLeads.find(
+      (x) =>
+        x.workspaceId === c.workspaceId &&
+        !x.isDeleted &&
+        x.originSystem === "CONTACT_CENTER" &&
+        x.originExternalId === c.customerIdentityId,
+    );
+    const assignee = c.currentAssigneeUserId
+      ? this.store.state.users.find((x) => x.id === c.currentAssigneeUserId && !x.isDeleted)
+      : undefined;
+    const queue = c.queueId
+      ? this.store.state.contactCenterQueues.find(
+          (x) => x.id === c.queueId && x.workspaceId === c.workspaceId,
+        )
+      : undefined;
+    const activeConnection = this.store.state.channelConnections.find(
+      (x) =>
+        x.workspaceId === c.workspaceId &&
+        x.channelId === c.channelId &&
+        x.status === "ACTIVE",
+    );
+    const supportsMedia = activeConnection
+      ? Boolean(this.connectors.get(activeConnection.providerKey).capabilities().media)
+      : false;
+    const msgs = this.store.state.conversationMessages
+      .filter((x) => x.conversationId === c.id && x.workspaceId === c.workspaceId)
+      .sort((a, b) => a.occurredAt.getTime() - b.occurredAt.getTime());
+    const lastMsg = msgs.at(-1) ?? null;
+
+    const customerAddress = identity
+      ? identity.kind === "PHONE"
+        ? `+${identity.normalizedValue.replace(/^\+/, "")}`
+        : identity.normalizedValue
+      : null;
+    const contactName = contact
+      ? (contact.displayName || `${contact.firstName} ${contact.lastName}`.trim()).trim()
+      : null;
+    const assigneeName = assignee
+      ? `${assignee.firstName} ${assignee.lastName}`.trim() || assignee.email
+      : null;
+    const customerLabel =
+      contactName || company?.name || lead?.title || customerAddress || "Unknown customer";
+    const lastMessageAt = lastMsg?.occurredAt ?? c.lastCustomerMessageAt ?? c.lastAgentMessageAt ?? c.openedAt;
+    const unread =
+      c.status !== "CLOSED" &&
+      Boolean(c.lastCustomerMessageAt) &&
+      (!c.lastAgentMessageAt ||
+        c.lastCustomerMessageAt!.getTime() > c.lastAgentMessageAt.getTime());
+
+    return {
+      ...c,
+      channelName: channel?.name ?? null,
+      channelType: channel?.type ?? null,
+      queueName: queue?.name ?? null,
+      queueRoutingMode: queue?.routingMode ?? null,
+      supportsMedia,
+      customerKind: identity?.kind ?? null,
+      customerAddress,
+      customerLabel,
+      assigneeName,
+      contactName,
+      companyName: company?.name ?? null,
+      dealTitle: deal?.title ?? null,
+      primaryLeadId: lead?.id ?? null,
+      leadTitle: lead?.title ?? null,
+      lastMessagePreview: lastMsg?.body ?? null,
+      lastMessageDirection: lastMsg?.direction ?? null,
+      lastMessageAt,
+      messageCount: msgs.length,
+      unread,
+    };
+  }
+  private ensureWhatsappContact(
+    channel: Channel,
+    identity: { id: string; contactId?: string | null },
+    phoneDigits: string,
+    pushName: string | null,
+  ) {
+    if (!this.crmCore) return;
+    const workspace = this.store.state.workspaces.find(
+      (x) => x.id === channel.workspaceId && !x.isDeleted,
+    );
+    const candidateUserIds = [
+      channel.serviceUserId,
+      workspace?.ownerUserId,
+      ...this.store.state.workspaceMemberships
+        .filter(
+          (m) =>
+            m.workspaceId === channel.workspaceId &&
+            m.status === "ACTIVE" &&
+            !m.isDeleted,
+        )
+        .map((m) => m.userId),
+    ].filter((id): id is string => Boolean(id));
+
+    const actorUser = candidateUserIds
+      .map((id) => this.store.state.users.find((u) => u.id === id && !u.isDeleted))
+      .find(
+        (u) => Boolean(u) && this.access.isActiveMember(channel.workspaceId, u!.id),
+      );
+    if (!actorUser) return;
+
+    const { firstName, lastName } = splitDisplayName(pushName, phoneDigits);
+    const contact = this.crmCore.createContact(actorUser, channel.workspaceId, {
+      firstName,
+      lastName,
+      responsibleUserId: actorUser.id,
+      communications: [{ type: "PHONE", value: `+${phoneDigits}`, isPrimary: true }],
+      forceCreate: true,
+    });
+    identity.contactId = contact.id;
+    this.support.serviceEvent(
+      channel.workspaceId,
+      "CONTACT_CENTER_CUSTOMER_CREATED",
+      "CONTACT",
+      contact.id,
+      { channelId: channel.id },
+    );
+  }
+  private evolutionConnector(): EvolutionChannelConnector {
+    const connector = this.connectors.get(WHATSAPP_WEB_PROVIDER_KEY);
+    if (connector instanceof EvolutionChannelConnector) return connector;
+    const fallback = new EvolutionChannelConnector(() =>
+      EvolutionClient.fromConfig(getEvolutionConfig()),
+    );
+    return fallback;
+  }
+  private connection(workspaceId: string, id: string): ChannelConnection {
+    const x = this.store.state.channelConnections.find(
+      (c) => c.id === id && c.workspaceId === workspaceId,
+    );
+    if (!x)
+      throw new AppError(
+        "CHANNEL_CONNECTION_NOT_FOUND",
+        "Channel connection was not found.",
+        404,
+      );
+    return x;
+  }
   private conversation(workspaceId: string, id: string) {
     const x = this.store.state.customerConversations.find(
       (x) => x.id === id && x.workspaceId === workspaceId,
@@ -1771,8 +2755,13 @@ export class ContactCenterService {
       );
     return x;
   }
-  private safeConnection<T extends { secretReference?: string | null }>(x: T) {
-    return { ...x, secretReference: x.secretReference ? "[REDACTED]" : null };
+  private safeConnection<T extends ChannelConnection>(x: T) {
+    const {
+      encryptedToken: _encryptedToken,
+      encryptedWebhookSecret: _encryptedWebhookSecret,
+      ...rest
+    } = x;
+    return { ...rest, secretReference: x.secretReference ? "[REDACTED]" : null };
   }
   private parts(date: Date, timeZone: string) {
     const parts = new Intl.DateTimeFormat("en-US", {

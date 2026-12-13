@@ -6,6 +6,7 @@ import { claimDueJobsInDb } from './automation/db-claim';
 import { hydrateState, persistState } from './persistence';
 import { prisma } from './prisma-client';
 import { claimCalendarReminders } from './collab/calendar/reminder-delivery';
+import { claimDueWebhookDeliveriesInDb } from './intelligence/webhook-db-claim';
 import { LeaseJobRunner } from './jobs/lease-runner';
 
 /** The Collaboration module imports response helpers while constructing the application.
@@ -207,6 +208,11 @@ async function withState<T>(handler: () => Promise<T>): Promise<{ result?: T; er
     } catch (ingestError) {
       console.error('Automation ingestion failed:', ingestError);
     }
+    try {
+      context().intelligence.webhooks.ingestPendingOutboxEvents();
+    } catch (webhookIngestError) {
+      console.error('Webhook ingestion failed:', webhookIngestError);
+    }
     committed = true;
     outcome = { result };
   } catch (error) {
@@ -320,6 +326,19 @@ export async function runCalendarReminders(limit = 25, now?: Date) {
   return context().collab.calendar.reminderRunner({ unit: runStateUnit,
     claimDue: (count, token, at) => claimCalendarReminders(prisma, count, token, at),
   }).runDue({ limit, now });
+}
+
+/** Outgoing webhook deliveries claim durable leases, run HTTP I/O outside the state transaction, and persist each result. */
+export async function runWebhookDeliveries(limit = 25, now?: Date) {
+  return context().intelligence.webhooks.dispatchDueDeliveries({
+    limit,
+    now,
+    ingest: true,
+    state: {
+      unit: runStateUnit,
+      claimDue: (count, token, at, leaseMs) => claimDueWebhookDeliveriesInDb(prisma, count, token, at, leaseMs),
+    },
+  });
 }
 
 /** Each availability page commits separately; competing processes are fenced by the durable row version. */

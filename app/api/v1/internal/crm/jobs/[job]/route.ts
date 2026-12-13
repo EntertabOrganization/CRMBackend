@@ -4,7 +4,7 @@ import { NextRequest } from 'next/server';
 import { appContext } from '@/src/server/app-context';
 import { badRequest, unauthorized } from '@/src/server/errors';
 import { readJson } from '@/src/server/request';
-import { fail, ok, route, runAutomationDue, runCalendarReminders, runCalendarAvailability, runUploadCleanup, runUploadProcessing, runFileObjectGarbage, runDocumentEditCleanup, runDocumentGeneration } from '@/src/server/response';
+import { fail, ok, route, runAutomationDue, runCalendarReminders, runCalendarAvailability, runUploadCleanup, runUploadProcessing, runFileObjectGarbage, runDocumentEditCleanup, runDocumentGeneration, runWebhookDeliveries } from '@/src/server/response';
 import { AutomationDiagnosticRetention } from '@/src/server/automation/diagnostic-retention';
 import { prisma } from '@/src/server/prisma-client';
 
@@ -33,8 +33,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       return ok(await new AutomationDiagnosticRetention(prisma).run(await readJson(request, 64 * 1024)));
     } catch (error) { return fail(error); }
   }
-  if (jobName === 'automation-run' || jobName === 'calendar-reminders' || jobName === 'calendar-availability' || jobName === 'booking-notifications' || jobName === 'upload-cleanup' || jobName === 'upload-processing' || jobName === 'file-object-garbage' || jobName === 'document-edit-cleanup' || jobName === 'document-generation') {
-    // Runs outside the request transaction wrapper. Reminder/automation claims use leases; availability pages
+  if (jobName === 'automation-run' || jobName === 'calendar-reminders' || jobName === 'calendar-availability' || jobName === 'booking-notifications' || jobName === 'webhook-deliveries' || jobName === 'upload-cleanup' || jobName === 'upload-processing' || jobName === 'file-object-garbage' || jobName === 'document-edit-cleanup' || jobName === 'document-generation') {
+    // Runs outside the request transaction wrapper. Reminder/automation/webhook claims use leases; availability pages
     // use optimistic version fencing. Each worker commits its own bounded steps without nesting the request queue.
     try {
       assertJobToken(request);
@@ -42,7 +42,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       const body = await readJson<Record<string, unknown>>(request, uploadJob ? 64 * 1024 : undefined);
       if (uploadJob && (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some(key => key !== 'limit')))
         throw badRequest('VALIDATION_ERROR', 'Supply an object containing only limit.');
-      if (jobName === 'calendar-reminders' || jobName === 'calendar-availability' || jobName === 'booking-notifications' || uploadJob) {
+      if (jobName === 'calendar-reminders' || jobName === 'calendar-availability' || jobName === 'booking-notifications' || jobName === 'webhook-deliveries' || uploadJob) {
         if (body.limit !== undefined && (typeof body.limit !== 'number' || !Number.isInteger(body.limit) || body.limit < 1 || body.limit > 100))
           throw badRequest('VALIDATION_ERROR', 'limit must be an integer between 1 and 100.');
         const limit = typeof body.limit === 'number' ? body.limit : 25;
@@ -52,6 +52,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         if (jobName === 'file-object-garbage') return ok(await runFileObjectGarbage(limit));
         if (jobName === 'upload-processing') return ok(await runUploadProcessing(limit));
         if (jobName === 'booking-notifications') return ok(await appContext.bookingNotifications.runDue(limit));
+        if (jobName === 'webhook-deliveries') return ok(await runWebhookDeliveries(limit));
         return ok(await (jobName === 'calendar-availability' ? runCalendarAvailability(limit) : runCalendarReminders(limit)));
       }
       return ok(await runAutomationDue(typeof body.limit === 'number' ? Math.min(Math.max(body.limit, 1), 100) : 25));

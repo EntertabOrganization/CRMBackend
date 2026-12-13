@@ -70,7 +70,16 @@ function createAppContext(contentAuthority?: FileContentAuthority) {
   const automation = new AutomationModule({ store, access, realtime, fields, registry, crm, crmCore, activities });
   automation.setNotificationPort(notifications);
   const commercialPack = new CommercialCaptureContactCenterModule({ store, access, crmCore, crm, fields });
-  const intelligence = new DataIntegrationIntelligenceAnalyticsModule({ store, access, crmCore });
+  let collabRef: CollaborationModule | null = null;
+  const intelligence = new DataIntegrationIntelligenceAnalyticsModule({
+    store,
+    access,
+    crmCore,
+    crmPipeline: () => crm,
+    tasks: () => collabRef?.tasks.tasks,
+    activities: () => activities,
+    timeline: () => timeline,
+  });
   const collab = new CollaborationModule({ store, access, realtime, files: () => ports.files, notifications: () => ports.notifications,
     authorizeFileContent: contentAuthority ?? (async (actor, key, purpose) => {
       const { SpaTransferService } = await import('./spa/transfer-service');
@@ -81,6 +90,7 @@ function createAppContext(contentAuthority?: FileContentAuthority) {
         await authorizeSpaFileBindings(tx, new SpaPolicyService(prisma), actor.workspaceId, actor.user.id, key, purpose);
       }, { timeout: 30000 });
     }) });
+  collabRef = collab;
   for (const adapter of registry.list()) collab.attachments.register({ entityType: adapter.entityType,
     exists: (workspaceId, id) => Boolean(adapter.findRecord(workspaceId, id)), authorize: (actor, id, write) => {
     if (!adapter.findRecord(actor.workspaceId, id) || !adapter.canRead(actor, id) || write && !adapter.canUpdate(actor, id))

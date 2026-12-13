@@ -1,6 +1,13 @@
 import type { Row } from './openapi-extensions';
 export const INTELLIGENCE_TAGS=[{name:'Data Quality'},{name:'Imports & Exports'},{name:'Integrations'},{name:'Sales Intelligence'},{name:'Analytics'}];
 const rows:Row[]=[
+  ['/data-quality/duplicate-scans/{id}/resume','post','Data Quality','Resume the next persisted scan checkpoint batch.'],
+  ['/data-quality/overview','get','Data Quality','Permission-filtered duplicate counts, monthly merges, communication completeness and invalid formats.'],
+  ['/data-quality/duplicate-scans','get','Data Quality','List persisted scan history for the current principal.'],
+  ['/data-quality/scans','post','Data Quality','Execute an idempotent quality scan and persist scores.'],
+  ['/data-quality/merges','get','Data Quality','List permitted merge audit operations.'],
+  ['/data-quality/duplicate-exclusions','post','Data Quality','Dismiss a pair as not a duplicate.'],
+  ['/data-quality/duplicate-exclusions/{id}','delete','Data Quality','Remove an exclusion and reopen the pair.'],
   ['/data-quality/duplicates','get','Data Quality','List permission-filtered duplicate candidates.'],['/data-quality/duplicate-scans','post','Data Quality','Start an idempotent duplicate scan job.'],['/data-quality/merges/preview','post','Data Quality','Preview a same-type CRM merge.'],['/data-quality/merges','post','Data Quality','Execute a version-checked CRM merge.'],['/data-quality/findings','get','Data Quality','List permission-filtered quality findings.'],
   ['/imports','post','Imports & Exports','Create a CSV/XLSX import job.'],['/imports/{id}/start','post','Imports & Exports','Start an import with Idempotency-Key.'],['/imports/{id}/undo','post','Imports & Exports','Conditionally undo safe import effects.'],['/exports','post','Imports & Exports','Create a private CSV/XLSX export.'],['/exports/{id}/download','post','Imports & Exports','Authorize a private export download.'],['/batch','post','Integrations','Run up to 50 independently validated operations.'],
   ['/integrations/api-credentials','post','Integrations','Create a scoped one-time-reveal API credential.'],['/integrations/connections','post','Integrations','Create an adapter-backed connection.'],['/integrations/connections/{id}/sync','post','Integrations','Start incremental synchronization.'],['/integrations/webhook-subscriptions','post','Integrations','Create a signed webhook subscription.'],

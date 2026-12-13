@@ -12,6 +12,7 @@ import { RequisiteService } from './requisite-service';
 import { CommercialBackgroundJobService } from './background-job-service';
 import { FormProtectionRegistry, HmacFormProtectionAdapter } from './form-protection';
 import { DeterministicFormFileAdapter, ObjectStorageFormFileAdapter } from './form-files';
+import { EvolutionChannelConnector } from './whatsapp-evolution';
 
 export class CommercialCaptureContactCenterModule {
   readonly requisites:RequisiteService;
@@ -50,7 +51,8 @@ export class CommercialCaptureContactCenterModule {
       .register(testProviders?new DeterministicChannelConnector('telegram','test-telegram-secret',['SENT','DELIVERED','READ']):new UnconfiguredChannelConnector('telegram'))
       .register(testProviders?new DeterministicChannelConnector('sms','test-sms-secret',['SENT','DELIVERED']):new UnconfiguredChannelConnector('sms'))
       .register(testProviders?new DeterministicChannelConnector('telephony','test-telephony-secret',['SENT']):new UnconfiguredChannelConnector('telephony'))
-      .register(testProviders?new DeterministicChannelConnector('callback','test-callback-secret',['SENT']):new UnconfiguredChannelConnector('callback'));
+      .register(testProviders?new DeterministicChannelConnector('callback','test-callback-secret',['SENT']):new UnconfiguredChannelConnector('callback'))
+      .register(new EvolutionChannelConnector());
     this.contactCenter=new ContactCenterService(deps.store,deps.access,this.channelConnectors,deps.crmCore,deps.crm);
     this.jobs=new CommercialBackgroundJobService(deps.store,deps.access,this.commerce,this.forms,this.contactCenter);
   }
@@ -61,3 +63,6 @@ export * from './payment-providers';
 export * from './channel-connectors';
 export * from './form-protection';
 export * from './form-files';
+export * from './whatsapp-config';
+export * from './evolution-client';
+export * from './whatsapp-evolution';

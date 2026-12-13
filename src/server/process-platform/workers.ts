@@ -1,4 +1,5 @@
 import { prisma } from '../prisma-client';
+import { DataQualityScanWorker } from '../intelligence/data-quality-worker';
 import { SpaMigrationService } from '../spa/migration-service';
 import { SpaRecurrenceService } from '../spa/recurrence-service';
 import { SpaTransferService } from '../spa/transfer-service';
@@ -43,8 +44,10 @@ export class ProcessPlatformWorkers {
   private readonly inventoryReconciliation = new InventoryReconciliationService(prisma);
   private readonly inventoryControlledJobs = new InventoryControlledJobsService(prisma);
   private readonly suite = new SuiteWorkers(prisma);
+  private readonly dataQualityScans = new DataQualityScanWorker(prisma);
   stop() { this.stopped = true; }
   async tick() {
+    const dataQualityScans = await this.dataQualityScans.tick(5);
     const migrations = await this.migrations.runDue(10);
     const recurrence = await this.recurrence.runDue(10);
     const transfers = await this.transfers.runTransfers(5);
@@ -69,7 +72,64 @@ export class ProcessPlatformWorkers {
     const inventoryReconciliation = await this.inventoryReconciliation.tick(5);
     const inventoryControlledJobs = await this.inventoryControlledJobs.tick(5);
     const businessSuite = await this.suite.tick();
-    return { migrations, recurrence, transfers, purges, workflowDispatch, workflowWaits,workflowEvents,workflowSchedules,workflowCallbacks,workflowCompensations,workflowReconciliation,workflowRetention,inventoryExpiry,commerceCarts,commerceDelivery,commercePayments,commerceRefunds,commercePaymentCallbacks,commerceReconciliation,commerceCrmSync,commercePaidReservations,inventoryReconciliation,inventoryControlledJobs,businessSuite };
+    const commercialJobs = await this.tickCommercialJobs();
+    const webhookDeliveries = await this.tickWebhookDeliveries();
+    return { dataQualityScans, migrations, recurrence, transfers, purges, workflowDispatch, workflowWaits,workflowEvents,workflowSchedules,workflowCallbacks,workflowCompensations,workflowReconciliation,workflowRetention,inventoryExpiry,commerceCarts,commerceDelivery,commercePayments,commerceRefunds,commercePaymentCallbacks,commerceReconciliation,commerceCrmSync,commercePaidReservations,inventoryReconciliation,inventoryControlledJobs,businessSuite,commercialJobs,webhookDeliveries };
+  }
+  private async tickWebhookDeliveries() {
+    try {
+      const work = await prisma.$queryRaw<Array<{ id: string }>>`
+        SELECT d.id::text AS id
+        FROM webhook_deliveries d
+        JOIN webhook_subscriptions s
+          ON s.id = d.subscription_id
+         AND s.workspace_id = d.workspace_id
+         AND s.status = 'ACTIVE'
+        WHERE d.status = 'PENDING'
+           OR (d.status = 'RETRY_WAIT' AND d.next_attempt_at <= NOW())
+           OR (d.status = 'DELIVERING' AND (d.lease_expires_at IS NULL OR d.lease_expires_at <= NOW()))
+        UNION ALL
+        SELECT e.id::text AS id
+        FROM outbox_events e
+        JOIN webhook_subscriptions s
+          ON s.workspace_id = e.workspace_id
+         AND s.status = 'ACTIVE'
+         AND (s.event_types @> jsonb_build_array(e.event_type) OR s.event_types @> '["*"]'::jsonb)
+        WHERE NOT EXISTS (
+          SELECT 1
+          FROM webhook_deliveries d
+          WHERE d.workspace_id = e.workspace_id
+            AND d.subscription_id = s.id
+            AND d.event_id = e.id::text
+            AND d.original_delivery_id IS NULL
+        )
+        LIMIT 1
+      `;
+      if (!work.length) return { claimed: 0, delivered: 0, retried: 0, deadLetter: 0, skipped: 0 };
+      const { runWebhookDeliveries } = await import('../response');
+      return await runWebhookDeliveries(25);
+    } catch {
+      return null;
+    }
+  }
+  private async tickCommercialJobs() {
+    try {
+      const due = await prisma.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM commercial_pack_records
+        WHERE collection = 'backgroundJobs'
+          AND data->>'status' = 'PENDING'
+          AND (data->>'runAt')::timestamptz <= NOW()
+        LIMIT 1
+      `;
+      if (!due.length) return { claimed: 0, results: [] };
+      const [{ runStateUnit }, { appContext }] = await Promise.all([
+        import('../response'),
+        import('../app-context'),
+      ]);
+      return await runStateUnit(() => appContext.commercialPack.jobs.runDue(new Date(), 25));
+    } catch {
+      return null;
+    }
   }
   async run() {
     while (!this.stopped) {

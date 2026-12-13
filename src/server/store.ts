@@ -102,7 +102,7 @@ import type {
   IntegrationConnection, IntegrationProviderEvent, KpiTarget, MarketingCost, MergeOperation, MergeRedirect, MetricVersion,
   PrivateArtifact, QualityFinding, QualityRule, QualityScore, ReportSchedule, ReportScheduleRun, RetentionRecord,
   SemanticDataset, SourceOverride, SourceRule, SyncConflict, SyncRun, TrackingAsset, TrafficSource, Visitor,
-  VisitorIdentityLink, VisitorSession, WebhookDelivery, WebhookSubscription,
+  VisitorIdentityLink, VisitorSession, WebhookDelivery, WebhookSubscription, IncomingWebhook, IncomingWebhookLog,
 } from './intelligence/types';
 import type {
   Project, ProjectMember, ProjectStage, ProjectStageHistory, ProjectTool, Task, TaskChecklist, TaskChecklistItem,
@@ -363,6 +363,8 @@ export type DbState = TasksProjectsState & CalendarEventsState & CalendarRecurre
   syncConflicts: SyncConflict[];
   webhookSubscriptions: WebhookSubscription[];
   webhookDeliveries: WebhookDelivery[];
+  incomingWebhooks: IncomingWebhook[];
+  incomingWebhookLogs: IncomingWebhookLog[];
   integrationProviderEvents: IntegrationProviderEvent[];
   trafficSources: TrafficSource[];
   sourceRules: SourceRule[];
@@ -533,6 +535,8 @@ export class InMemoryStore {
       syncConflicts: [],
       webhookSubscriptions: [],
       webhookDeliveries: [],
+      incomingWebhooks: [],
+      incomingWebhookLogs: [],
       integrationProviderEvents: [],
       trafficSources: [],
       sourceRules: [],

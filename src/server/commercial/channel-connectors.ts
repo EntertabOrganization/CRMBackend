@@ -1,8 +1,10 @@
 import { createHmac, timingSafeEqual } from 'crypto';
 import { AppError } from '../errors';
+import type { ChannelConnection, ConversationMessageMedia } from './types';
 
 export type NormalizedChannelEvent={eventId:string;externalConversationId:string;externalIdentity:string;externalMessageId:string;eventType:'MESSAGE'|'DELIVERED'|'READ'|'FAILED';occurredAt:Date;text?:string;messageType?:string};
-export interface ChannelConnector { key():string; verifyInbound(headers:Record<string,string>,rawBody:string):Promise<unknown>; normalizeInbound(event:unknown):NormalizedChannelEvent; sendMessage(input:{conversationId:string;localMessageId:string;text:string}):Promise<{externalMessageId:string;status:'SENT'|'DELIVERED'}>; capabilities():{deliveryStates:string[];media:boolean}; }
+export type ChannelSendInput={conversationId:string;localMessageId:string;text:string;recipient?:string;connection?:ChannelConnection;media?:ConversationMessageMedia|null};
+export interface ChannelConnector { key():string; verifyInbound(headers:Record<string,string>,rawBody:string):Promise<unknown>; normalizeInbound(event:unknown):NormalizedChannelEvent; sendMessage(input:ChannelSendInput):Promise<{externalMessageId:string;status:'SENT'|'DELIVERED'}>; capabilities():{deliveryStates:string[];media:boolean}; }
 export class DeterministicChannelConnector implements ChannelConnector {
   sends:string[]=[]; failNext=false;
   constructor(private readonly providerKey:string,private readonly secret:string,private readonly states:string[]=['SENT','DELIVERED']){}
